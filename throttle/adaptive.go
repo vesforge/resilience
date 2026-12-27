@@ -1,0 +1,222 @@
+// Package throttle implements Google SRE client-side adaptive throttling
+// backed by a sliding ring-buffer time window.
+package throttle
+
+import (
+	"context"
+	"math/rand/v2"
+	"sync"
+	"time"
+
+	"github.com/vesforge/resilience/core"
+)
+
+type bucket struct {
+	requests int64
+	accepts  int64
+}
+
+// Config configures an Adaptive throttler.
+type Config struct {
+	// Name identifies this throttler in callbacks and diagnostics.
+	Name string
+
+	// K controls aggressiveness (Google SRE recommends ~2.0). Must be > 1.0.
+	// Defaults to 2.0.
+	K float64
+
+	// Window is the total sliding window length. Defaults to 10s.
+	Window time.Duration
+
+	// Buckets is the number of ring-buffer slices inside Window. Defaults to 10.
+	Buckets int
+
+	// MinRequests prevents dropping traffic before the window has enough samples.
+	// Defaults to 10.
+	MinRequests int64
+
+	// Clock abstracts time access. Defaults to core.RealClock{}.
+	Clock core.Clock
+
+	// RandFloat64 returns a float in [0.0, 1.0). Defaults to math/rand/v2.Float64.
+	RandFloat64 func() float64
+
+	// OnDrop is invoked outside the lock when a request is dropped locally.
+	OnDrop func(name string, dropProb float64)
+}
+
+// Adaptive implements client-side adaptive throttling using:
+//
+//	p = max(0, (requests - K * accepts) / (requests + 1))
+type Adaptive struct {
+	cfg        Config
+	bucketSize time.Duration
+
+	mu          sync.Mutex
+	buckets     []bucket
+	currentIdx  int
+	lastAdvance time.Time
+}
+
+// New creates and validates an Adaptive throttler.
+func New(cfg Config) (*Adaptive, error) {
+	if cfg.K < 0 || (cfg.K > 0 && cfg.K <= 1.0) {
+		return nil, core.InvalidConfigf("throttle K must be > 1.0, got %v", cfg.K)
+	}
+	if cfg.Window < 0 {
+		return nil, core.InvalidConfigf("throttle window must be non-negative")
+	}
+	if cfg.Buckets < 0 {
+		return nil, core.InvalidConfigf("throttle buckets must be non-negative")
+	}
+	if cfg.MinRequests < 0 {
+		return nil, core.InvalidConfigf("throttle min requests must be non-negative")
+	}
+	if cfg.K == 0 {
+		cfg.K = 2.0
+	}
+	if cfg.Window == 0 {
+		cfg.Window = 10 * time.Second
+	}
+	if cfg.Buckets == 0 {
+		cfg.Buckets = 10
+	}
+	if cfg.MinRequests == 0 {
+		cfg.MinRequests = 10
+	}
+	if cfg.Clock == nil {
+		cfg.Clock = core.RealClock{}
+	}
+	if cfg.RandFloat64 == nil {
+		cfg.RandFloat64 = rand.Float64
+	}
+
+	bucketSize := cfg.Window / time.Duration(cfg.Buckets)
+	if bucketSize <= 0 {
+		bucketSize = time.Millisecond
+	}
+
+	return &Adaptive{
+		cfg:         cfg,
+		bucketSize:  bucketSize,
+		buckets:     make([]bucket, cfg.Buckets),
+		lastAdvance: cfg.Clock.Now(),
+	}, nil
+}
+
+// Name returns the throttler name.
+func (a *Adaptive) Name() string {
+	return a.cfg.Name
+}
+
+// Allow evaluates whether a request should proceed and records it in the window.
+// When false is returned, the caller must not invoke the backend or Record.
+func (a *Adaptive) Allow() bool {
+	now := a.cfg.Clock.Now()
+	a.mu.Lock()
+	a.advanceLocked(now)
+	reqs, accepts := a.totalsLocked()
+	prob := a.probability(reqs, accepts)
+	dropped := prob > 0 && a.cfg.RandFloat64() < prob
+	a.buckets[a.currentIdx].requests++
+	cb := a.cfg.OnDrop
+	name := a.cfg.Name
+	a.mu.Unlock()
+
+	if dropped && cb != nil {
+		cb(name, prob)
+	}
+	return !dropped
+}
+
+// Record records whether an allowed request was accepted by the backend.
+func (a *Adaptive) Record(accepted bool) {
+	if !accepted {
+		return
+	}
+	now := a.cfg.Clock.Now()
+	a.mu.Lock()
+	a.advanceLocked(now)
+	a.buckets[a.currentIdx].accepts++
+	a.mu.Unlock()
+}
+
+// DropProbability returns the current local rejection probability in [0, 1].
+func (a *Adaptive) DropProbability() float64 {
+	now := a.cfg.Clock.Now()
+	a.mu.Lock()
+	a.advanceLocked(now)
+	reqs, accepts := a.totalsLocked()
+	a.mu.Unlock()
+	return a.probability(reqs, accepts)
+}
+
+// Execute runs fn if allowed by the adaptive throttler and records its result.
+func (a *Adaptive) Execute(ctx context.Context, fn func(context.Context) error) error {
+	if !a.Allow() {
+		return core.ErrThrottled
+	}
+	err := fn(ctx)
+	a.Record(err == nil)
+	return err
+}
+
+// Do executes fn through adaptive throttler a and returns its typed value.
+func Do[T any](ctx context.Context, a *Adaptive, fn func(context.Context) (T, error)) (T, error) {
+	var zero T
+	if a == nil {
+		return fn(ctx)
+	}
+	if !a.Allow() {
+		return zero, core.ErrThrottled
+	}
+	val, err := fn(ctx)
+	a.Record(err == nil)
+	return val, err
+}
+
+func (a *Adaptive) probability(reqs, accepts int64) float64 {
+	if reqs < a.cfg.MinRequests {
+		return 0
+	}
+	numerator := float64(reqs) - a.cfg.K*float64(accepts)
+	if numerator <= 0 {
+		return 0
+	}
+	p := numerator / float64(reqs+1)
+	if p > 1 {
+		return 1
+	}
+	return p
+}
+
+func (a *Adaptive) advanceLocked(now time.Time) {
+	if !now.After(a.lastAdvance) {
+		return
+	}
+	steps := int(now.Sub(a.lastAdvance) / a.bucketSize)
+	if steps <= 0 {
+		return
+	}
+	if steps >= len(a.buckets) {
+		for i := range a.buckets {
+			a.buckets[i] = bucket{}
+		}
+		a.currentIdx = 0
+		a.lastAdvance = now
+		return
+	}
+	for i := 0; i < steps; i++ {
+		a.currentIdx = (a.currentIdx + 1) % len(a.buckets)
+		a.buckets[a.currentIdx] = bucket{}
+	}
+	a.lastAdvance = a.lastAdvance.Add(time.Duration(steps) * a.bucketSize)
+}
+
+func (a *Adaptive) totalsLocked() (reqs, accepts int64) {
+	for _, b := range a.buckets {
+		reqs += b.requests
+		accepts += b.accepts
+	}
+	return reqs, accepts
+}
