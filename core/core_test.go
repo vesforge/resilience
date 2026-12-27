@@ -70,7 +70,7 @@ func TestRealClockAndSleepContext(t *testing.T) {
 	if err := SleepContext(context.Background(), 10*time.Millisecond); err != nil {
 		t.Fatalf("SleepContext(10ms): %v", err)
 	}
-	if clk.Since(start) < 0 {
+	if clk.Now().Before(start) {
 		t.Fatal("clock went backwards")
 	}
 

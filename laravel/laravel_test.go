@@ -3,6 +3,7 @@ package resilience
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -184,4 +185,184 @@ func TestProtectMiddleware(t *testing.T) {
 			t.Fatalf("got status %d, want 504", resp.Status)
 		}
 	})
+
+	t.Run("panic in HalfOpen does not wedge breaker", func(t *testing.T) {
+		cb, _ := breaker.New(breaker.Config{
+			FailureThreshold:  1,
+			OpenTimeout:       10 * time.Millisecond,
+			HalfOpenMaxProbes: 1,
+		})
+		mw := Protect{Breaker: cb}
+		// Trip breaker open.
+		_ = mw.Handle(newReq(), func(_ *web.Request) *web.Response {
+			return &web.Response{Status: http.StatusInternalServerError}
+		})
+		time.Sleep(15 * time.Millisecond)
+
+		var recovered bool
+		func() {
+			defer func() {
+				if recover() != nil {
+					recovered = true
+				}
+			}()
+			_ = mw.Handle(newReq(), func(_ *web.Request) *web.Response {
+				panic("handler panic")
+			})
+		}()
+		if !recovered {
+			t.Fatal("expected panic to propagate")
+		}
+		if cb.State() != breaker.StateOpen {
+			t.Fatalf("expected HalfOpen panic to reopen breaker, got %v", cb.State())
+		}
+	})
+
+	t.Run("breaker checked before bulkhead and wait deadline maps to 504", func(t *testing.T) {
+		cb, _ := breaker.New(breaker.Config{FailureThreshold: 1, OpenTimeout: time.Minute})
+		_ = cb.Execute(context.Background(), func(context.Context) error { return http.ErrAbortHandler })
+		bh, _ := bulkhead.New(bulkhead.Config{MaxConcurrent: 1, MaxWait: time.Second})
+		release, _ := bh.Acquire(context.Background())
+		defer release()
+
+		mw := Protect{Breaker: cb, Bulkhead: bh}
+		resp := mw.Handle(newReq(), func(_ *web.Request) *web.Response {
+			return &web.Response{Status: http.StatusOK}
+		})
+		if resp.Status != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "" {
+			t.Fatalf("expected open breaker 503 without Retry-After, got status=%d Retry-After=%q", resp.Status, resp.Header.Get("Retry-After"))
+		}
+
+		// Bulkhead wait hitting request context deadline returns 504.
+		mwBH := Protect{Bulkhead: bh}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+		defer cancel()
+		r := httptest.NewRequest(http.MethodGet, "/orders", nil).WithContext(ctx)
+		respTimeout := mwBH.Handle(web.NewRequest(r), func(_ *web.Request) *web.Response {
+			return &web.Response{Status: http.StatusOK}
+		})
+		if respTimeout.Status != http.StatusGatewayTimeout {
+			t.Fatalf("expected 504 on bulkhead wait DeadlineExceeded, got %d", respTimeout.Status)
+		}
+	})
+
+	t.Run("custom allowlist IsFailure panic reopens HalfOpen breaker", func(t *testing.T) {
+		errUpstream := errors.New("upstream")
+		cb, err := breaker.New(breaker.Config{
+			FailureThreshold:  1,
+			OpenTimeout:       10 * time.Millisecond,
+			HalfOpenMaxProbes: 1,
+			IsFailure:         func(err error) bool { return errors.Is(err, errUpstream) },
+		})
+		if err != nil {
+			t.Fatalf("breaker.New: %v", err)
+		}
+		_ = cb.Execute(context.Background(), func(context.Context) error { return errUpstream })
+		time.Sleep(15 * time.Millisecond)
+
+		mw := Protect{Breaker: cb}
+		var recovered bool
+		func() {
+			defer func() {
+				if recover() != nil {
+					recovered = true
+				}
+			}()
+			_ = mw.Handle(newReq(), func(_ *web.Request) *web.Response {
+				panic("handler panic")
+			})
+		}()
+		if !recovered {
+			t.Fatal("expected panic to propagate")
+		}
+		if cb.State() != breaker.StateOpen {
+			t.Fatalf("expected HalfOpen panic to reopen breaker even with allowlist IsFailure, got %v", cb.State())
+		}
+	})
+
+	t.Run("bulkhead rejection does not trip or close custom IsFailure breaker", func(t *testing.T) {
+		errUpstream := errors.New("upstream")
+		cb, err := breaker.New(breaker.Config{
+			FailureThreshold:  2,
+			OpenTimeout:       10 * time.Millisecond,
+			HalfOpenMaxProbes: 1,
+			IsFailure:         func(err error) bool { return errors.Is(err, errUpstream) },
+		})
+		if err != nil {
+			t.Fatalf("breaker.New: %v", err)
+		}
+		bh, _ := bulkhead.New(bulkhead.Config{MaxConcurrent: 1})
+		release, _ := bh.Acquire(context.Background())
+		defer release()
+
+		mw := Protect{Breaker: cb, Bulkhead: bh}
+		_ = cb.Execute(context.Background(), func(context.Context) error { return errUpstream })
+		resp := mw.Handle(newReq(), func(_ *web.Request) *web.Response {
+			return &web.Response{Status: http.StatusOK}
+		})
+		if resp.Status != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "1" {
+			t.Fatalf("expected 503 Retry-After: 1, got status=%d Retry-After=%q", resp.Status, resp.Header.Get("Retry-After"))
+		}
+		if cb.Counts().ConsecutiveFailures != 1 || cb.Counts().Requests != 1 {
+			t.Fatalf("bulkhead rejection must not touch breaker counts, got %+v", cb.Counts())
+		}
+
+		// Also verify bulkhead rejection in HalfOpen does not close the breaker.
+		_ = cb.Execute(context.Background(), func(context.Context) error { return errUpstream })
+		time.Sleep(15 * time.Millisecond)
+		respHO := mw.Handle(newReq(), func(_ *web.Request) *web.Response {
+			return &web.Response{Status: http.StatusOK}
+		})
+		if respHO.Status != http.StatusServiceUnavailable || respHO.Header.Get("Retry-After") != "1" {
+			t.Fatalf("expected 503 Retry-After: 1 in HalfOpen, got status=%d Retry-After=%q", respHO.Status, respHO.Header.Get("Retry-After"))
+		}
+		if cb.State() != breaker.StateHalfOpen {
+			t.Fatalf("bulkhead rejection in HalfOpen must not close breaker, got %v", cb.State())
+		}
+	})
+}
+
+func TestPackageCopyCollisionAndNilSafety(t *testing.T) {
+	explicitCB, _ := breaker.New(breaker.Config{Name: "explicit"})
+	profileCB, _ := breaker.New(breaker.Config{Name: "profile"})
+	pkg := New(Config{
+		Breakers: map[string]*breaker.Breaker{"svc": explicitCB},
+		Clients: map[string]ClientProfile{
+			"svc": {Breaker: profileCB},
+		},
+	})
+
+	if got, ok := pkg.Breaker("svc"); !ok || got != explicitCB {
+		t.Fatal("expected explicit breaker entry to be preserved on key collision")
+	}
+
+	c1, err := pkg.Client("svc")
+	if err != nil {
+		t.Fatalf("pkg.Client: %v", err)
+	}
+	c1.Timeout = 5 * time.Second
+	c2, err := pkg.Client("svc")
+	if err != nil {
+		t.Fatalf("pkg.Client 2: %v", err)
+	}
+	if c2.Timeout != 0 {
+		t.Fatalf("expected Client to return a shallow copy, got shared Timeout=%v", c2.Timeout)
+	}
+
+	var nilPkg *Package
+	if err := nilPkg.Register(nil); err != nil {
+		t.Fatalf("nil Register: %v", err)
+	}
+	if _, err := nilPkg.Client("x"); err == nil {
+		t.Fatal("expected error from nil Package.Client")
+	}
+	if _, ok := nilPkg.Breaker("x"); ok {
+		t.Fatal("expected false from nil Package.Breaker")
+	}
+	if _, ok := nilPkg.Bulkhead("x"); ok {
+		t.Fatal("expected false from nil Package.Bulkhead")
+	}
+	if _, ok := nilPkg.Throttle("x"); ok {
+		t.Fatal("expected false from nil Package.Throttle")
+	}
 }

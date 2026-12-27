@@ -136,3 +136,38 @@ func TestBulkheadInvalidConfigAndStress(t *testing.T) {
 		t.Fatalf("expected 0 in-flight after stress test, got %d", b.InFlight())
 	}
 }
+
+func TestBulkheadTryAcquireAndNilExecute(t *testing.T) {
+	var rejected atomic.Int32
+	b, err := New(Config{
+		MaxConcurrent: 1,
+		OnReject:      func(_ string) { rejected.Add(1) },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	release, ok := b.TryAcquire()
+	if !ok || release == nil {
+		t.Fatal("expected TryAcquire to succeed")
+	}
+	if _, ok := b.TryAcquire(); ok {
+		t.Fatal("expected second TryAcquire to fail when full")
+	}
+	if rejected.Load() != 1 {
+		t.Fatalf("expected 1 reject callback, got %d", rejected.Load())
+	}
+	release()
+	if b.InFlight() != 0 {
+		t.Fatalf("expected 0 in-flight after release, got %d", b.InFlight())
+	}
+
+	var nilBH *Bulkhead
+	called := false
+	if err := nilBH.Execute(context.Background(), func(context.Context) error {
+		called = true
+		return nil
+	}); err != nil || !called {
+		t.Fatalf("nil Execute failed: called=%v err=%v", called, err)
+	}
+}

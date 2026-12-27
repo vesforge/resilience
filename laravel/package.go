@@ -30,6 +30,13 @@ type ClientProfile struct {
 	// RetryNonIdempotent permits retrying POST/PATCH requests without Idempotency-Key.
 	RetryNonIdempotent bool
 
+	// MaxReplayBodyBytes caps request body bytes buffered for retries when
+	// req.GetBody is nil. Zero uses the httpx default (1 MiB).
+	MaxReplayBodyBytes int64
+
+	// StatusClassifier optionally overrides HTTP status code outcome classification.
+	StatusClassifier func(statusCode int) httpx.Outcome
+
 	// Breaker optionally attaches a circuit breaker.
 	Breaker *breaker.Breaker
 
@@ -49,12 +56,18 @@ type Config struct {
 	Clients map[string]ClientProfile
 
 	// Breakers optionally registers additional named circuit breakers for status inspection.
+	// If a key collides with a name in Clients carrying a different instance, the
+	// explicitly registered entry is preserved rather than overwritten.
 	Breakers map[string]*breaker.Breaker
 
 	// Bulkheads optionally registers additional named bulkheads for status inspection.
+	// If a key collides with a name in Clients carrying a different instance, the
+	// explicitly registered entry is preserved rather than overwritten.
 	Bulkheads map[string]*bulkhead.Bulkhead
 
 	// Throttles optionally registers additional named adaptive throttlers for status inspection.
+	// If a key collides with a name in Clients carrying a different instance, the
+	// explicitly registered entry is preserved rather than overwritten.
 	Throttles map[string]*throttle.Adaptive
 }
 
@@ -104,20 +117,32 @@ func New(cfg Config) *Package {
 		if profile.RetryNonIdempotent {
 			opts = append(opts, httpx.WithRetryNonIdempotent(true))
 		}
+		if profile.MaxReplayBodyBytes > 0 {
+			opts = append(opts, httpx.WithMaxReplayBodyBytes(profile.MaxReplayBodyBytes))
+		}
+		if profile.StatusClassifier != nil {
+			opts = append(opts, httpx.WithStatusClassifier(profile.StatusClassifier))
+		}
 		if profile.Breaker != nil {
 			opts = append(opts, httpx.WithBreaker(profile.Breaker))
-			p.breakers[name] = profile.Breaker
+			if _, exists := p.breakers[name]; !exists {
+				p.breakers[name] = profile.Breaker
+			}
 		}
 		if profile.Bulkhead != nil {
 			opts = append(opts, httpx.WithBulkhead(profile.Bulkhead))
-			p.bulkheads[name] = profile.Bulkhead
+			if _, exists := p.bulkheads[name]; !exists {
+				p.bulkheads[name] = profile.Bulkhead
+			}
 		}
 		if profile.Retry != nil {
 			opts = append(opts, httpx.WithRetry(profile.Retry))
 		}
 		if profile.Throttle != nil {
 			opts = append(opts, httpx.WithThrottle(profile.Throttle))
-			p.throttles[name] = profile.Throttle
+			if _, exists := p.throttles[name]; !exists {
+				p.throttles[name] = profile.Throttle
+			}
 		}
 		p.clients[name] = &http.Client{
 			Transport: httpx.NewTransport(profile.Base, opts...),
@@ -129,33 +154,49 @@ func New(cfg Config) *Package {
 
 // Register wires the resilience:status CLI command into app.
 func (p *Package) Register(app *laravel.Registrar) error {
+	if p == nil || app == nil {
+		return nil
+	}
 	app.Commands(&statusCommand{pkg: p})
 	return nil
 }
 
-// Client returns the named resilient *http.Client configured in Config.Clients.
+// Client returns a shallow copy of the named resilient *http.Client configured
+// in Config.Clients so callers may customize Timeout, Jar, or CheckRedirect safely.
 func (p *Package) Client(name string) (*http.Client, error) {
+	if p == nil {
+		return nil, fmt.Errorf("resilience/laravel: unknown client profile %q", name)
+	}
 	c, ok := p.clients[name]
 	if !ok {
 		return nil, fmt.Errorf("resilience/laravel: unknown client profile %q", name)
 	}
-	return c, nil
+	return &http.Client{Transport: c.Transport}, nil
 }
 
 // Breaker returns the named circuit breaker if registered.
 func (p *Package) Breaker(name string) (*breaker.Breaker, bool) {
+	if p == nil {
+		return nil, false
+	}
 	b, ok := p.breakers[name]
 	return b, ok
 }
 
 // Bulkhead returns the named bulkhead if registered.
 func (p *Package) Bulkhead(name string) (*bulkhead.Bulkhead, bool) {
+	if p == nil {
+		return nil, false
+	}
 	b, ok := p.bulkheads[name]
 	return b, ok
 }
 
 // Throttle returns the named adaptive throttler if registered.
 func (p *Package) Throttle(name string) (*throttle.Adaptive, bool) {
+	if p == nil {
+		return nil, false
+	}
 	th, ok := p.throttles[name]
 	return th, ok
 }

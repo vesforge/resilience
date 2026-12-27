@@ -1,11 +1,12 @@
 // Package breaker implements a thread-safe finite state circuit breaker
-// supporting consecutive failure thresholds, failure ratios, rolling count
-// windows, bounded half-open probes, and state change callbacks.
+// supporting consecutive failure thresholds, failure ratios, periodic tumbling
+// count windows, bounded half-open probes, and state change callbacks.
 package breaker
 
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"time"
 
@@ -40,11 +41,11 @@ func (s State) String() string {
 
 // Counts holds execution counters for the current breaker generation/window.
 type Counts struct {
-	Requests             uint32
-	TotalSuccesses       uint32
-	TotalFailures        uint32
-	ConsecutiveSuccesses uint32
-	ConsecutiveFailures  uint32
+	Requests             uint64
+	TotalSuccesses       uint64
+	TotalFailures        uint64
+	ConsecutiveSuccesses uint64
+	ConsecutiveFailures  uint64
 }
 
 // Config configures a Breaker instance.
@@ -54,15 +55,15 @@ type Config struct {
 
 	// FailureThreshold opens a closed breaker after this many consecutive failures.
 	// Defaults to 5 when neither FailureThreshold nor FailureRatio is set.
-	FailureThreshold uint32
+	FailureThreshold uint64
 
-	// FailureRatio optionally opens a closed breaker when TotalFailures/Requests
-	// is at least FailureRatio and Requests >= MinRequests. Must be in (0, 1].
+	// FailureRatio optionally opens a closed breaker when TotalFailures/completed
+	// is at least FailureRatio and completed >= MinRequests. Must be in (0, 1].
 	FailureRatio float64
 
-	// MinRequests is the minimum request count before FailureRatio is evaluated.
+	// MinRequests is the minimum completed request count before FailureRatio is evaluated.
 	// Defaults to 1 when FailureRatio is set and MinRequests is 0.
-	MinRequests uint32
+	MinRequests uint64
 
 	// OpenTimeout is how long the breaker stays open before transitioning to half-open.
 	// Defaults to 30s.
@@ -70,18 +71,21 @@ type Config struct {
 
 	// HalfOpenMaxProbes limits concurrent probe requests allowed in half-open state.
 	// Defaults to 1.
-	HalfOpenMaxProbes uint32
+	HalfOpenMaxProbes uint64
 
 	// SuccessThreshold is the consecutive probe successes needed to close from half-open.
 	// Defaults to 1.
-	SuccessThreshold uint32
+	SuccessThreshold uint64
 
-	// Window optionally resets closed-state counts periodically after this duration.
-	// Zero disables automatic rolling reset.
+	// Window optionally resets closed-state counts periodically after this duration
+	// (tumbling window). Zero disables automatic reset.
 	Window time.Duration
 
 	// IsFailure classifies whether a returned error counts as a failure.
 	// Defaults to err != nil && !errors.Is(err, context.Canceled).
+	// When a custom IsFailure returns false for a non-nil error other than
+	// context.Canceled, it is treated as a benign success so HalfOpen can
+	// close and ConsecutiveFailures resets.
 	IsFailure func(err error) bool
 
 	// OnStateChange is invoked outside the breaker mutex whenever state changes.
@@ -94,19 +98,20 @@ type Config struct {
 // Breaker guards operations against cascading failures using Closed, Open, and
 // Half-Open states.
 type Breaker struct {
-	cfg Config
+	cfg             Config
+	customIsFailure bool
 
 	mu               sync.Mutex
 	state            State
 	generation       uint64
 	counts           Counts
 	expiry           time.Time
-	halfOpenInFlight uint32
+	halfOpenInFlight uint64
 }
 
 // New creates and validates a new Breaker.
 func New(cfg Config) (*Breaker, error) {
-	if cfg.FailureRatio < 0 || cfg.FailureRatio > 1 {
+	if math.IsNaN(cfg.FailureRatio) || math.IsInf(cfg.FailureRatio, 0) || cfg.FailureRatio < 0 || cfg.FailureRatio > 1 {
 		return nil, core.InvalidConfigf("breaker failure ratio must be in [0, 1], got %v", cfg.FailureRatio)
 	}
 	if cfg.OpenTimeout < 0 {
@@ -131,6 +136,7 @@ func New(cfg Config) (*Breaker, error) {
 	if cfg.SuccessThreshold == 0 {
 		cfg.SuccessThreshold = 1
 	}
+	customIsFailure := cfg.IsFailure != nil
 	if cfg.IsFailure == nil {
 		cfg.IsFailure = defaultIsFailure
 	}
@@ -139,8 +145,9 @@ func New(cfg Config) (*Breaker, error) {
 	}
 
 	b := &Breaker{
-		cfg:   cfg,
-		state: StateClosed,
+		cfg:             cfg,
+		customIsFailure: customIsFailure,
+		state:           StateClosed,
 	}
 	b.resetExpiryLocked(cfg.Clock.Now())
 	return b, nil
@@ -155,29 +162,25 @@ func (b *Breaker) Name() string {
 	return b.cfg.Name
 }
 
-// State returns the current effective breaker state, advancing Open to Half-Open
-// if OpenTimeout has elapsed.
-func (b *Breaker) State() State {
+// Snapshot returns a read-only point-in-time view of the effective breaker state
+// and counters without mutating internal state or firing callbacks.
+func (b *Breaker) Snapshot() (State, Counts) {
 	now := b.cfg.Clock.Now()
 	b.mu.Lock()
-	state, cb := b.currentStateLocked(now)
-	b.mu.Unlock()
-	if cb != nil {
-		cb()
-	}
+	defer b.mu.Unlock()
+	return b.effectiveStateLocked(now)
+}
+
+// State returns the current effective breaker state without mutating state or
+// firing callbacks.
+func (b *Breaker) State() State {
+	state, _ := b.Snapshot()
 	return state
 }
 
-// Counts returns a snapshot of the current breaker counters.
+// Counts returns a read-only snapshot of the current effective breaker counters.
 func (b *Breaker) Counts() Counts {
-	now := b.cfg.Clock.Now()
-	b.mu.Lock()
-	_, cb := b.currentStateLocked(now)
-	counts := b.counts
-	b.mu.Unlock()
-	if cb != nil {
-		cb()
-	}
+	_, counts := b.Snapshot()
 	return counts
 }
 
@@ -185,6 +188,11 @@ func (b *Breaker) Counts() Counts {
 // On success it returns a done callback that must be called exactly once with
 // the operation's error result. If rejected, it returns core.ErrCircuitOpen.
 func (b *Breaker) Allow() (done func(err error), err error) {
+	done, _, err = b.allow()
+	return done, err
+}
+
+func (b *Breaker) allow() (done func(err error), fail func(), err error) {
 	now := b.cfg.Clock.Now()
 	b.mu.Lock()
 	state, cb := b.currentStateLocked(now)
@@ -193,7 +201,7 @@ func (b *Breaker) Allow() (done func(err error), err error) {
 		if cb != nil {
 			cb()
 		}
-		return nil, core.ErrCircuitOpen
+		return nil, nil, core.ErrCircuitOpen
 	}
 	if state == StateHalfOpen {
 		if b.halfOpenInFlight >= b.cfg.HalfOpenMaxProbes {
@@ -201,7 +209,7 @@ func (b *Breaker) Allow() (done func(err error), err error) {
 			if cb != nil {
 				cb()
 			}
-			return nil, core.ErrCircuitOpen
+			return nil, nil, core.ErrCircuitOpen
 		}
 		b.halfOpenInFlight++
 	}
@@ -213,24 +221,33 @@ func (b *Breaker) Allow() (done func(err error), err error) {
 	}
 
 	var once sync.Once
-	return func(opErr error) {
+	done = func(opErr error) {
 		once.Do(func() {
-			b.afterRequest(gen, state == StateHalfOpen, opErr)
+			b.afterRequest(gen, state == StateHalfOpen, opErr, false)
 		})
-	}, nil
+	}
+	fail = func() {
+		once.Do(func() {
+			b.afterRequest(gen, state == StateHalfOpen, nil, true)
+		})
+	}
+	return done, fail, nil
 }
 
 // Execute runs fn if the breaker allows it and records the outcome.
-// Panics inside fn are recorded as failures and then re-panicked.
+// Panics inside fn are unconditionally recorded as failures and re-panicked.
 func (b *Breaker) Execute(ctx context.Context, fn func(context.Context) error) error {
-	done, err := b.Allow()
+	if b == nil {
+		return fn(ctx)
+	}
+	done, fail, err := b.allow()
 	if err != nil {
 		return err
 	}
 
 	defer func() {
 		if r := recover(); r != nil {
-			done(errors.New("resilience: panic in circuit breaker execution"))
+			fail()
 			panic(r)
 		}
 	}()
@@ -241,19 +258,20 @@ func (b *Breaker) Execute(ctx context.Context, fn func(context.Context) error) e
 }
 
 // Do runs fn through breaker b and returns its typed value.
+// Panics inside fn are unconditionally recorded as failures and re-panicked.
 func Do[T any](ctx context.Context, b *Breaker, fn func(context.Context) (T, error)) (T, error) {
 	var zero T
 	if b == nil {
 		return fn(ctx)
 	}
-	done, err := b.Allow()
+	done, fail, err := b.allow()
 	if err != nil {
 		return zero, err
 	}
 
 	defer func() {
 		if r := recover(); r != nil {
-			done(errors.New("resilience: panic in circuit breaker execution"))
+			fail()
 			panic(r)
 		}
 	}()
@@ -263,9 +281,9 @@ func Do[T any](ctx context.Context, b *Breaker, fn func(context.Context) (T, err
 	return val, err
 }
 
-func (b *Breaker) afterRequest(gen uint64, wasHalfOpen bool, opErr error) {
+func (b *Breaker) afterRequest(gen uint64, wasHalfOpen bool, opErr error, forceFailure bool) {
 	now := b.cfg.Clock.Now()
-	isFailure := b.cfg.IsFailure(opErr)
+	isFailure := forceFailure || b.cfg.IsFailure(opErr)
 
 	b.mu.Lock()
 	// Always release half-open probe slot if still in the same generation.
@@ -291,7 +309,7 @@ func (b *Breaker) afterRequest(gen uint64, wasHalfOpen bool, opErr error) {
 		case StateHalfOpen:
 			cb = b.setStateLocked(StateOpen, now)
 		}
-	} else if opErr == nil {
+	} else if opErr == nil || (b.customIsFailure && !errors.Is(opErr, context.Canceled)) {
 		b.counts.TotalSuccesses++
 		b.counts.ConsecutiveSuccesses++
 		b.counts.ConsecutiveFailures = 0
@@ -310,13 +328,30 @@ func (b *Breaker) shouldTripLocked() bool {
 	if b.cfg.FailureThreshold > 0 && b.counts.ConsecutiveFailures >= b.cfg.FailureThreshold {
 		return true
 	}
-	if b.cfg.FailureRatio > 0 && b.counts.Requests >= b.cfg.MinRequests {
-		ratio := float64(b.counts.TotalFailures) / float64(b.counts.Requests)
-		if ratio >= b.cfg.FailureRatio {
-			return true
+	if b.cfg.FailureRatio > 0 {
+		completed := b.counts.TotalSuccesses + b.counts.TotalFailures
+		if completed >= b.cfg.MinRequests {
+			ratio := float64(b.counts.TotalFailures) / float64(completed)
+			if ratio >= b.cfg.FailureRatio {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func (b *Breaker) effectiveStateLocked(now time.Time) (State, Counts) {
+	switch b.state {
+	case StateClosed:
+		if !b.expiry.IsZero() && !now.Before(b.expiry) {
+			return StateClosed, Counts{}
+		}
+	case StateOpen:
+		if !b.expiry.IsZero() && !now.Before(b.expiry) {
+			return StateHalfOpen, Counts{}
+		}
+	}
+	return b.state, b.counts
 }
 
 func (b *Breaker) currentStateLocked(now time.Time) (State, func()) {

@@ -3,6 +3,7 @@ package hedge
 import (
 	"context"
 	"errors"
+	"math"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -52,9 +53,9 @@ func TestHedgeReturnsFastBackupAndCancelsSlowPrimary(t *testing.T) {
 
 func TestHedgeBudgetBlocksExtraAttempts(t *testing.T) {
 	budget, err := retry.NewBudget(retry.BudgetConfig{
-		MaxTokens:        1,
-		RefillPerSuccess: 0.1,
-		MinTokensPerSec:  0.001,
+		MaxTokens:            1,
+		DisableSuccessRefill: true,
+		DisableFloorRefill:   true,
 	})
 	if err != nil {
 		t.Fatalf("NewBudget: %v", err)
@@ -103,5 +104,68 @@ func TestHedgeAllFailAndInvalidConfig(t *testing.T) {
 	})
 	if !errors.Is(err, boom) {
 		t.Fatalf("expected boom, got %v", err)
+	}
+}
+
+func TestHedgePanicRecoveryDiscardAndExecute(t *testing.T) {
+	if _, err := New(Config{Delay: 10 * time.Millisecond, MaxHedges: math.MaxInt}); !errors.Is(err, core.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for math.MaxInt MaxHedges, got %v", err)
+	}
+
+	h, err := New(Config{Delay: 15 * time.Millisecond, MaxHedges: 1})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Panic inside spawned goroutine re-panics on caller goroutine.
+	var panicked atomic.Bool
+	func() {
+		defer func() {
+			if r := recover(); r == "hedge boom" {
+				panicked.Store(true)
+			}
+		}()
+		_, _ = Do(context.Background(), h, func(context.Context) (string, error) {
+			panic("hedge boom")
+		})
+	}()
+	if !panicked.Load() {
+		t.Fatal("expected hedge panic to propagate to caller goroutine")
+	}
+
+	// DoWithDiscard invokes discard for losing attempt's successful result.
+	var discarded atomic.Int32
+	var calls atomic.Int32
+	releasePrimary := make(chan struct{})
+	val, err := DoWithDiscard(context.Background(), h, func(context.Context) (string, error) {
+		if calls.Add(1) == 1 {
+			<-releasePrimary
+			return "late-primary", nil
+		}
+		return "fast-backup", nil
+	}, func(v string) {
+		if v == "late-primary" {
+			discarded.Add(1)
+		}
+	})
+	close(releasePrimary)
+	if err != nil || val != "fast-backup" {
+		t.Fatalf("got (%q, %v), want (fast-backup, nil)", val, err)
+	}
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for discarded.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if discarded.Load() != 1 {
+		t.Fatalf("expected losing result to be discarded once, got %d", discarded.Load())
+	}
+
+	// Execute works on non-nil and nil receivers.
+	if err := h.Execute(context.Background(), func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	var nilH *Hedger
+	if err := nilH.Execute(context.Background(), func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("nil Execute: %v", err)
 	}
 }

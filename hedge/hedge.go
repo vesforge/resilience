@@ -4,6 +4,7 @@ package hedge
 
 import (
 	"context"
+	"math"
 	"time"
 
 	"github.com/vesforge/resilience/core"
@@ -41,26 +42,50 @@ func New(cfg Config) (*Hedger, error) {
 	if cfg.MaxHedges < 0 {
 		return nil, core.InvalidConfigf("hedge max hedges must be non-negative")
 	}
+	if cfg.MaxHedges == math.MaxInt {
+		return nil, core.InvalidConfigf("hedge max hedges must be less than math.MaxInt")
+	}
 	if cfg.MaxHedges == 0 {
 		cfg.MaxHedges = 1
 	}
 	return &Hedger{cfg: cfg}, nil
 }
 
+// Execute runs fn with hedging. It is safe to call on a nil receiver.
+func (h *Hedger) Execute(ctx context.Context, fn func(context.Context) error) error {
+	_, err := Do(ctx, h, func(c context.Context) (struct{}, error) {
+		return struct{}{}, fn(c)
+	})
+	return err
+}
+
 type result[T any] struct {
-	val T
-	err error
+	val      T
+	err      error
+	panicked bool
+	panicVal any
 }
 
 // Do runs fn with hedging. It returns the first non-error result and cancels
 // all other in-flight attempts. If every attempt fails, it returns the last error.
 func Do[T any](ctx context.Context, h *Hedger, fn func(context.Context) (T, error)) (T, error) {
+	return DoWithDiscard(ctx, h, fn, nil)
+}
+
+// DoWithDiscard runs fn with hedging and invokes discard on any losing attempt's
+// value that completes with a nil error after another attempt has already won
+// or ctx has been canceled. Panics inside spawned attempts are re-panicked on
+// the caller goroutine.
+func DoWithDiscard[T any](ctx context.Context, h *Hedger, fn func(context.Context) (T, error), discard func(T)) (T, error) {
 	var zero T
 	if h == nil {
 		return fn(ctx)
 	}
 	if err := ctx.Err(); err != nil {
 		return zero, err
+	}
+	if h.cfg.MaxHedges == math.MaxInt {
+		return zero, core.InvalidConfigf("hedge max hedges must be less than math.MaxInt")
 	}
 
 	hedgeCtx, cancel := context.WithCancel(ctx)
@@ -71,8 +96,29 @@ func Do[T any](ctx context.Context, h *Hedger, fn func(context.Context) (T, erro
 
 	launch := func() {
 		go func() {
+			var res result[T]
+			defer func() {
+				if r := recover(); r != nil {
+					res = result[T]{panicked: true, panicVal: r}
+				}
+				results <- res
+			}()
 			val, err := fn(hedgeCtx)
-			results <- result[T]{val: val, err: err}
+			res = result[T]{val: val, err: err}
+		}()
+	}
+
+	drain := func(remaining int) {
+		if discard == nil || remaining <= 0 {
+			return
+		}
+		go func() {
+			for i := 0; i < remaining; i++ {
+				res := <-results
+				if res.err == nil && !res.panicked {
+					discard(res.val)
+				}
+			}
 		}()
 	}
 
@@ -97,8 +143,14 @@ func Do[T any](ctx context.Context, h *Hedger, fn func(context.Context) (T, erro
 		select {
 		case res := <-results:
 			completed++
+			if res.panicked {
+				cancel()
+				drain(launched - completed)
+				panic(res.panicVal)
+			}
 			if res.err == nil {
 				cancel()
+				drain(launched - completed)
 				h.cfg.Budget.RecordSuccess()
 				return res.val, nil
 			}
@@ -117,6 +169,7 @@ func Do[T any](ctx context.Context, h *Hedger, fn func(context.Context) (T, erro
 			}
 		case <-ctx.Done():
 			cancel()
+			drain(launched - completed)
 			return zero, ctx.Err()
 		}
 	}

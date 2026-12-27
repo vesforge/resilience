@@ -10,19 +10,21 @@ import (
 
 	"github.com/vesforge/resilience/breaker"
 	"github.com/vesforge/resilience/bulkhead"
+	"github.com/vesforge/resilience/core"
 	"github.com/vesforge/resilience/timeout"
 )
 
 // Protect is a Laravel Go HTTP middleware that guards downstream handlers with
-// an optional bulkhead, circuit breaker, and request timeout budget.
+// an optional circuit breaker, bulkhead, and request timeout budget.
 type Protect struct {
+	// Breaker fails fast with 503 Service Unavailable when open.
+	// Handler responses with status >= 500 and panics count as breaker failures.
+	Breaker *breaker.Breaker
+
 	// Bulkhead limits concurrent requests reaching the handler.
 	// When saturated, Protect responds with 503 Service Unavailable and Retry-After: 1.
+	// Wait deadline expiration responds with 504 Gateway Timeout.
 	Bulkhead *bulkhead.Bulkhead
-
-	// Breaker fails fast with 503 Service Unavailable when open.
-	// Handler responses with status >= 500 count as breaker failures.
-	Breaker *breaker.Breaker
 
 	// Timeout bounds handler execution time. When exceeded locally, Protect
 	// returns 504 Gateway Timeout.
@@ -35,26 +37,24 @@ func (m Protect) Handle(r *web.Request, next web.Next) *web.Response {
 		return plainError(http.StatusBadRequest, "invalid request")
 	}
 
+	if m.Breaker != nil && m.Breaker.State() == breaker.StateOpen {
+		return plainError(http.StatusServiceUnavailable, "circuit breaker open")
+	}
+
 	if m.Bulkhead != nil {
 		release, err := m.Bulkhead.Acquire(r.Context())
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				return plainError(http.StatusRequestTimeout, "request canceled")
 			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return plainError(http.StatusGatewayTimeout, "gateway timeout")
+			}
 			resp := plainError(http.StatusServiceUnavailable, "service busy")
 			resp.Header.Set("Retry-After", "1")
 			return resp
 		}
 		defer release()
-	}
-
-	var done func(error)
-	if m.Breaker != nil {
-		var err error
-		done, err = m.Breaker.Allow()
-		if err != nil {
-			return plainError(http.StatusServiceUnavailable, "circuit breaker open")
-		}
 	}
 
 	parentCtx := r.Context()
@@ -64,23 +64,26 @@ func (m Protect) Handle(r *web.Request, next web.Next) *web.Response {
 		r = r.WithHTTP(r.Request.WithContext(tCtx))
 	}
 
-	resp := next(r)
-
-	if m.Timeout > 0 && errors.Is(r.Context().Err(), context.DeadlineExceeded) && parentCtx.Err() == nil {
-		if done != nil {
-			done(context.DeadlineExceeded)
+	run := func(ctx context.Context) (*web.Response, error) {
+		resp := next(r)
+		if m.Timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) && parentCtx.Err() == nil {
+			return plainError(http.StatusGatewayTimeout, "gateway timeout"), context.DeadlineExceeded
 		}
-		return plainError(http.StatusGatewayTimeout, "gateway timeout")
-	}
-
-	if done != nil {
 		if resp != nil && resp.Status >= http.StatusInternalServerError {
-			done(errors.New("resilience: server error response"))
-		} else {
-			done(nil)
+			return resp, errors.New("resilience: server error response")
 		}
+		return resp, nil
 	}
 
+	if m.Breaker == nil {
+		resp, _ := run(r.Context())
+		return resp
+	}
+
+	resp, err := breaker.Do(r.Context(), m.Breaker, run)
+	if errors.Is(err, core.ErrCircuitOpen) && resp == nil {
+		return plainError(http.StatusServiceUnavailable, "circuit breaker open")
+	}
 	return resp
 }
 

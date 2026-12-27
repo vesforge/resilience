@@ -4,6 +4,8 @@ package throttle
 
 import (
 	"context"
+	"errors"
+	"math"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -60,7 +62,7 @@ type Adaptive struct {
 
 // New creates and validates an Adaptive throttler.
 func New(cfg Config) (*Adaptive, error) {
-	if cfg.K < 0 || (cfg.K > 0 && cfg.K <= 1.0) {
+	if math.IsNaN(cfg.K) || math.IsInf(cfg.K, 0) || cfg.K < 0 || (cfg.K > 0 && cfg.K <= 1.0) {
 		return nil, core.InvalidConfigf("throttle K must be > 1.0, got %v", cfg.K)
 	}
 	if cfg.Window < 0 {
@@ -93,7 +95,7 @@ func New(cfg Config) (*Adaptive, error) {
 
 	bucketSize := cfg.Window / time.Duration(cfg.Buckets)
 	if bucketSize <= 0 {
-		bucketSize = time.Millisecond
+		return nil, core.InvalidConfigf("throttle window (%v) / buckets (%d) must be positive", cfg.Window, cfg.Buckets)
 	}
 
 	return &Adaptive{
@@ -117,7 +119,18 @@ func (a *Adaptive) Allow() bool {
 	a.advanceLocked(now)
 	reqs, accepts := a.totalsLocked()
 	prob := a.probability(reqs, accepts)
-	dropped := prob > 0 && a.cfg.RandFloat64() < prob
+	if prob <= 0 {
+		a.buckets[a.currentIdx].requests++
+		a.mu.Unlock()
+		return true
+	}
+	a.mu.Unlock()
+
+	// Call RNG outside the mutex to prevent contention or deadlock with custom hooks.
+	dropped := a.cfg.RandFloat64() < prob
+
+	a.mu.Lock()
+	a.advanceLocked(now)
 	a.buckets[a.currentIdx].requests++
 	cb := a.cfg.OnDrop
 	name := a.cfg.Name
@@ -141,6 +154,26 @@ func (a *Adaptive) Record(accepted bool) {
 	a.mu.Unlock()
 }
 
+// Unrecord removes one previously allowed request from the window when it
+// aborted locally (for example due to context.Canceled or bulkhead saturation)
+// so it is not counted as a backend rejection.
+func (a *Adaptive) Unrecord() {
+	if a == nil {
+		return
+	}
+	now := a.cfg.Clock.Now()
+	a.mu.Lock()
+	a.advanceLocked(now)
+	for i := 0; i < len(a.buckets); i++ {
+		idx := (a.currentIdx - i + len(a.buckets)) % len(a.buckets)
+		if a.buckets[idx].requests > 0 {
+			a.buckets[idx].requests--
+			break
+		}
+	}
+	a.mu.Unlock()
+}
+
 // DropProbability returns the current local rejection probability in [0, 1].
 func (a *Adaptive) DropProbability() float64 {
 	now := a.cfg.Clock.Now()
@@ -153,10 +186,20 @@ func (a *Adaptive) DropProbability() float64 {
 
 // Execute runs fn if allowed by the adaptive throttler and records its result.
 func (a *Adaptive) Execute(ctx context.Context, fn func(context.Context) error) error {
+	if a == nil {
+		return fn(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !a.Allow() {
 		return core.ErrThrottled
 	}
 	err := fn(ctx)
+	if errors.Is(err, context.Canceled) {
+		a.Unrecord()
+		return err
+	}
 	a.Record(err == nil)
 	return err
 }
@@ -167,10 +210,17 @@ func Do[T any](ctx context.Context, a *Adaptive, fn func(context.Context) (T, er
 	if a == nil {
 		return fn(ctx)
 	}
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
 	if !a.Allow() {
 		return zero, core.ErrThrottled
 	}
 	val, err := fn(ctx)
+	if errors.Is(err, context.Canceled) {
+		a.Unrecord()
+		return zero, err
+	}
 	a.Record(err == nil)
 	return val, err
 }
@@ -194,11 +244,11 @@ func (a *Adaptive) advanceLocked(now time.Time) {
 	if !now.After(a.lastAdvance) {
 		return
 	}
-	steps := int(now.Sub(a.lastAdvance) / a.bucketSize)
+	steps := int64(now.Sub(a.lastAdvance) / a.bucketSize)
 	if steps <= 0 {
 		return
 	}
-	if steps >= len(a.buckets) {
+	if steps >= int64(len(a.buckets)) {
 		for i := range a.buckets {
 			a.buckets[i] = bucket{}
 		}
@@ -206,7 +256,7 @@ func (a *Adaptive) advanceLocked(now time.Time) {
 		a.lastAdvance = now
 		return
 	}
-	for i := 0; i < steps; i++ {
+	for i := int64(0); i < steps; i++ {
 		a.currentIdx = (a.currentIdx + 1) % len(a.buckets)
 		a.buckets[a.currentIdx] = bucket{}
 	}

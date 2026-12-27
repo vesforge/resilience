@@ -3,6 +3,7 @@ package throttle
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,10 +25,6 @@ func (c *fakeClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.now
-}
-
-func (c *fakeClock) Since(t time.Time) time.Duration {
-	return c.Now().Sub(t)
 }
 
 func (c *fakeClock) Advance(d time.Duration) {
@@ -122,4 +119,75 @@ func TestAdaptiveInvalidConfigAndStress(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestAdaptiveHardeningRegressions(t *testing.T) {
+	// Reject NaN/Inf K and Window/Buckets <= 0.
+	for _, k := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if _, err := New(Config{K: k}); !errors.Is(err, core.ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for K=%v, got %v", k, err)
+		}
+	}
+	if _, err := New(Config{Window: 5 * time.Nanosecond, Buckets: 10}); !errors.Is(err, core.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for Window/Buckets <= 0, got %v", err)
+	}
+
+	// Idle overflow across a huge jump resets buckets cleanly.
+	clk := newFakeClock()
+	var th *Adaptive
+	th, err := New(Config{
+		K:           2.0,
+		Window:      10 * time.Second,
+		Buckets:     10,
+		MinRequests: 2,
+		Clock:       clk,
+		// Calling DropProbability from inside RandFloat64 proves mutex is not held.
+		RandFloat64: func() float64 {
+			_ = th.DropProbability()
+			return 0.99
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	for i := 0; i < 4; i++ {
+		_ = th.Execute(context.Background(), func(context.Context) error { return errors.New("fail") })
+	}
+	if p := th.DropProbability(); p <= 0 {
+		t.Fatalf("expected positive drop probability, got %v", p)
+	}
+	// Trigger RNG path outside lock (must not deadlock).
+	if !th.Allow() {
+		t.Fatal("expected Allow=true with rng=0.99")
+	}
+
+	// Very large idle jump resets cleanly.
+	clk.Advance(100 * 365 * 24 * time.Hour)
+	if p := th.DropProbability(); p != 0 {
+		t.Fatalf("expected 0 drop probability after huge idle jump, got %v", p)
+	}
+
+	// Already-canceled context is rejected before Allow(); mid-flight context.Canceled is unrecorded.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := th.Execute(canceledCtx, func(context.Context) error { return nil }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		_ = th.Execute(context.Background(), func(context.Context) error { return context.Canceled })
+	}
+	if p := th.DropProbability(); p != 0 {
+		t.Fatalf("expected canceled requests not to raise drop probability, got %v", p)
+	}
+
+	// Nil receiver Execute executes fn directly.
+	var nilThrottle *Adaptive
+	called := false
+	if err := nilThrottle.Execute(context.Background(), func(context.Context) error {
+		called = true
+		return nil
+	}); err != nil || !called {
+		t.Fatalf("nilThrottle.Execute got err=%v called=%v", err, called)
+	}
 }

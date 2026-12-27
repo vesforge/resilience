@@ -4,20 +4,20 @@ Composable fault-tolerance primitives and `net/http.RoundTripper` middleware for
 
 - **Zero external dependencies** in the core module (`github.com/vesforge/resilience`) — standard library only.
 - **Multi-module ready**: the [Laravel Go](https://go.laravel.com) adapter (`laravel/`) lives in an isolated sub-module so plain Go services never pull extra dependencies.
-- **Deterministic & race-tested**: injectable `core.Clock` and RNG hooks across sliding windows, circuit breakers, retry budgets, and hedged requests.
+- **Deterministic & race-tested**: injectable `core.Clock` and RNG hooks across sliding windows, circuit breakers, and retry budgets.
 
 ## Packages
 
 | Package | Description |
 | --- | --- |
 | `core` | Sentinel errors (`ErrCircuitOpen`, `ErrBulkheadFull`, `ErrTimeout`, `ErrThrottled`, `ErrBudgetExhausted`, `ErrRetriesExhausted`), `Permanent` error helper, `RetryAfterError`, `Clock`, and `SleepContext` |
-| `breaker` | Thread-safe finite state circuit breaker (`Closed` / `Open` / `Half-Open`) with consecutive thresholds, failure ratios, rolling count windows, and bounded half-open probes |
-| `bulkhead` | Bounded semaphore concurrency isolator with optional `MaxWait` and idempotent release |
+| `breaker` | Thread-safe finite state circuit breaker (`Closed` / `Open` / `Half-Open`) with consecutive thresholds, failure ratios, periodic tumbling count windows, bounded half-open probes, and read-only `Snapshot()` |
+| `bulkhead` | Bounded semaphore concurrency isolator with `TryAcquire`, optional `MaxWait`, and idempotent release |
 | `retry` | Exponential backoff with Full/Equal/No jitter, `Retry-After` overrides, permanent short-circuiting, and token-bucket `Budget` |
 | `throttle` | Google SRE client-side adaptive throttling backed by a sliding ring-buffer window |
 | `timeout` | Deadline-tightening `WithBudget` helper and local `ErrTimeout` execution wrappers |
-| `hedge` | Tail-latency hedged request runner with automatic cancellation of slower attempts and optional `retry.Budget` gating |
-| `httpx` | Composable `net/http.RoundTripper` and `*http.Client` layering total timeout, throttle, retry, circuit breaker, bulkhead, and per-attempt timeout |
+| `hedge` | Tail-latency hedged request runner (`Do`, `DoWithDiscard`, `Execute`) with automatic cancellation of slower attempts and optional `retry.Budget` gating |
+| `httpx` | Composable `net/http.RoundTripper` and `*http.Client` layering total timeout, throttle, retry, bulkhead, circuit breaker, and per-attempt timeout |
 | `laravel` | Thin `go.laravel.com v0.7.0` adapter sub-module (`laravel.Package`, `Protect` middleware, named HTTP clients, `resilience:status` CLI command) |
 
 ## Quick Start
@@ -56,8 +56,8 @@ client := httpx.NewClient(
     httpx.WithTotalTimeout(5*time.Second),
     httpx.WithThrottle(th),
     httpx.WithRetry(rp),
-    httpx.WithBreaker(cb),
     httpx.WithBulkhead(bh),
+    httpx.WithBreaker(cb),
     httpx.WithPerAttemptTimeout(2*time.Second),
 )
 
@@ -69,10 +69,10 @@ resp, err := client.Get("https://api.example.com/v1/rates")
 `httpx.NewTransport` wraps requests from outer to inner:
 
 ```text
-TotalTimeout -> AdaptiveThrottle -> Retry -> CircuitBreaker -> Bulkhead -> PerAttemptTimeout -> base.RoundTrip
+TotalTimeout -> AdaptiveThrottle -> Retry -> Bulkhead -> CircuitBreaker -> PerAttemptTimeout -> base.RoundTrip
 ```
 
-By default, only idempotent methods (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`) and requests carrying an `Idempotency-Key` header are retried. Discarded retry responses are drained (up to 64 KiB) and closed to preserve HTTP keep-alive connections.
+By default, only idempotent methods (`""`/`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`) and requests carrying an `Idempotency-Key` header are retried. Discarded retry responses are drained (up to 64 KiB) and closed to preserve HTTP keep-alive connections. Request timeout contexts stay alive until `resp.Body.Close()` so HTTP/2 and streaming HTTP/1.1 response bodies can be read safely. Custom status classifiers may return `OutcomeRetryableAccept` to retry responses such as per-tenant HTTP 429 without tripping the circuit breaker.
 
 ## Roadmap
 

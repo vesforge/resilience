@@ -52,9 +52,6 @@ type Config struct {
 	// attempt is the 1-based failed attempt number that triggered the retry.
 	OnRetry func(attempt int, err error, delay time.Duration)
 
-	// Clock abstracts time access. Defaults to core.RealClock{}.
-	Clock core.Clock
-
 	// RandFloat64 returns a float in [0.0, 1.0). Defaults to math/rand/v2.Float64.
 	RandFloat64 func() float64
 }
@@ -75,8 +72,13 @@ func New(cfg Config) (*Policy, error) {
 	if cfg.MaxDelay < 0 {
 		return nil, core.InvalidConfigf("retry max delay must be non-negative")
 	}
-	if cfg.Multiplier < 0 {
-		return nil, core.InvalidConfigf("retry multiplier must be non-negative")
+	if math.IsNaN(cfg.Multiplier) || math.IsInf(cfg.Multiplier, 0) || cfg.Multiplier < 0 {
+		return nil, core.InvalidConfigf("retry multiplier must be finite and non-negative, got %v", cfg.Multiplier)
+	}
+	switch cfg.Jitter {
+	case JitterFull, JitterEqual, JitterNone:
+	default:
+		return nil, core.InvalidConfigf("retry jitter strategy %d is invalid", cfg.Jitter)
 	}
 	if cfg.MaxAttempts == 0 {
 		cfg.MaxAttempts = 3
@@ -96,9 +98,6 @@ func New(cfg Config) (*Policy, error) {
 	if cfg.RetryIf == nil {
 		cfg.RetryIf = defaultRetryIf
 	}
-	if cfg.Clock == nil {
-		cfg.Clock = core.RealClock{}
-	}
 	if cfg.RandFloat64 == nil {
 		cfg.RandFloat64 = rand.Float64
 	}
@@ -111,6 +110,9 @@ func defaultRetryIf(err error) bool {
 	}
 	if core.IsPermanent(err) {
 		return false
+	}
+	if errors.Is(err, core.ErrTimeout) {
+		return true
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
@@ -141,9 +143,6 @@ func Do[T any](ctx context.Context, p *Policy, fn func(context.Context) (T, erro
 	var lastErr error
 	for attempt := 1; attempt <= p.cfg.MaxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			if lastErr != nil {
-				return zero, err
-			}
 			return zero, err
 		}
 
@@ -152,19 +151,31 @@ func Do[T any](ctx context.Context, p *Policy, fn func(context.Context) (T, erro
 			p.cfg.Budget.RecordSuccess()
 			return val, nil
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return zero, ctxErr
+		}
 		lastErr = err
 
 		if !p.cfg.RetryIf(err) {
 			return zero, err
 		}
 		if attempt == p.cfg.MaxAttempts {
+			if p.cfg.MaxAttempts == 1 {
+				return zero, lastErr
+			}
 			return zero, fmt.Errorf("%w: %w", core.ErrRetriesExhausted, lastErr)
+		}
+
+		delay := p.computeDelay(attempt, err)
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline)
+			if remaining <= 0 || delay >= remaining {
+				return zero, context.DeadlineExceeded
+			}
 		}
 		if p.cfg.Budget != nil && !p.cfg.Budget.TryConsume() {
 			return zero, fmt.Errorf("%w: %w", core.ErrBudgetExhausted, lastErr)
 		}
-
-		delay := p.computeDelay(attempt, err)
 		if p.cfg.OnRetry != nil {
 			p.cfg.OnRetry(attempt, err, delay)
 		}
@@ -186,15 +197,15 @@ func (p *Policy) computeDelay(attempt int, err error) time.Duration {
 
 	exp := float64(p.cfg.BaseDelay) * math.Pow(p.cfg.Multiplier, float64(attempt-1))
 	capped := time.Duration(math.Min(exp, float64(p.cfg.MaxDelay)))
-	if capped < 0 || capped > p.cfg.MaxDelay {
+	if math.IsNaN(exp) || capped < 0 || capped > p.cfg.MaxDelay {
 		capped = p.cfg.MaxDelay
 	}
 
 	r := p.cfg.RandFloat64()
-	if r < 0 {
+	if math.IsNaN(r) || r < 0 {
 		r = 0
-	} else if r >= 1 {
-		r = 0.999999
+	} else if math.IsInf(r, 1) || r >= 1 {
+		r = math.Nextafter(1.0, 0.0)
 	}
 
 	switch p.cfg.Jitter {

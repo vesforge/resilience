@@ -4,9 +4,9 @@ Thin [Laravel Go](https://go.laravel.com) (`v0.7.0`) adapter sub-module for `ves
 
 ## Features
 
-- `Package`: registers named resilient `*http.Client` profiles and exposes registered circuit breakers, bulkheads, and adaptive throttlers.
-- `Protect`: HTTP middleware enforcing optional `Bulkhead` (`503` + `Retry-After: 1`), `Breaker` (`503`), and `Timeout` (`504`).
-- `resilience:status`: CLI command displaying live breaker states/counts, bulkhead saturation, and adaptive throttle drop probability.
+- `Package`: registers named resilient `*http.Client` profiles (including `MaxReplayBodyBytes` and `StatusClassifier`), returns shallow client copies from `Client(name)`, preserves explicit `Breakers`/`Bulkheads`/`Throttles` entries on key collisions, and exposes registered components.
+- `Protect`: HTTP middleware enforcing optional `Breaker` (`503`, panic-safe), `Bulkhead` (`503` + `Retry-After: 1`, or `504` on wait deadline expiration), and `Timeout` (`504`).
+- `resilience:status`: CLI command displaying atomic point-in-time breaker snapshots, bulkhead saturation, and adaptive throttle drop probability.
 
 ## Usage
 

@@ -3,6 +3,8 @@ package retry
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -23,10 +25,6 @@ func (c *fakeClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.now
-}
-
-func (c *fakeClock) Since(t time.Time) time.Duration {
-	return c.Now().Sub(t)
 }
 
 func (c *fakeClock) Advance(d time.Duration) {
@@ -202,5 +200,156 @@ func TestRetryContextCancelMidSleep(t *testing.T) {
 	err = p.Execute(ctx, func(context.Context) error { return errors.New("retry me") })
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestRetryAndBudgetHardeningRegressions(t *testing.T) {
+	// Reject NaN/Inf floats and invalid jitter strategy.
+	for _, m := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if _, err := New(Config{Multiplier: m}); !errors.Is(err, core.ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for Multiplier=%v, got %v", m, err)
+		}
+	}
+	if _, err := New(Config{Jitter: JitterStrategy(99)}); !errors.Is(err, core.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for invalid Jitter, got %v", err)
+	}
+	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), 0.5} {
+		if _, err := NewBudget(BudgetConfig{MaxTokens: v}); !errors.Is(err, core.ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for MaxTokens=%v, got %v", v, err)
+		}
+	}
+	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if _, err := NewBudget(BudgetConfig{RefillPerSuccess: v}); !errors.Is(err, core.ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for RefillPerSuccess=%v, got %v", v, err)
+		}
+		if _, err := NewBudget(BudgetConfig{MinTokensPerSec: v}); !errors.Is(err, core.ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for MinTokensPerSec=%v, got %v", v, err)
+		}
+	}
+
+	// DisableFloorRefill and DisableSuccessRefill truly disable refills.
+	clk := newFakeClock()
+	b, err := NewBudget(BudgetConfig{
+		MaxTokens:            1,
+		DisableFloorRefill:   true,
+		DisableSuccessRefill: true,
+		Clock:                clk,
+	})
+	if err != nil {
+		t.Fatalf("NewBudget: %v", err)
+	}
+	if !b.TryConsume() {
+		t.Fatal("expected initial token")
+	}
+	clk.Advance(time.Hour)
+	b.RecordSuccess()
+	if got := b.Tokens(); got != 0 {
+		t.Fatalf("expected 0 tokens with both refills disabled, got %v", got)
+	}
+
+	// MaxAttempts == 1 returns lastErr directly without wrapping ErrRetriesExhausted.
+	pOne, err := New(Config{MaxAttempts: 1})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	sentinel := errors.New("single failure")
+	gotErr := pOne.Execute(context.Background(), func(context.Context) error { return sentinel })
+	if gotErr != sentinel || errors.Is(gotErr, core.ErrRetriesExhausted) {
+		t.Fatalf("MaxAttempts=1 got %v, want unwrapped sentinel", gotErr)
+	}
+
+	// defaultRetryIf retries core.ErrTimeout even when wrapping context.DeadlineExceeded.
+	wrappedTimeout := fmt.Errorf("%w: %w", core.ErrTimeout, context.DeadlineExceeded)
+	if !defaultRetryIf(wrappedTimeout) {
+		t.Fatal("expected defaultRetryIf to retry core.ErrTimeout wrapping context.DeadlineExceeded")
+	}
+
+	// RandFloat64 returning NaN or Inf produces bounded delay.
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		pRand, err := New(Config{
+			BaseDelay:   10 * time.Millisecond,
+			MaxDelay:    50 * time.Millisecond,
+			Jitter:      JitterFull,
+			RandFloat64: func() float64 { return bad },
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		d := pRand.computeDelay(1, errors.New("e"))
+		if d < 0 || d > 50*time.Millisecond {
+			t.Fatalf("RandFloat64=%v produced out-of-bounds delay %v", bad, d)
+		}
+	}
+
+	// Deadline check stops before consuming budget, OnRetry, or sleeping.
+	budget, err := NewBudget(BudgetConfig{
+		MaxTokens:            1,
+		DisableFloorRefill:   true,
+		DisableSuccessRefill: true,
+		Clock:                clk,
+	})
+	if err != nil {
+		t.Fatalf("NewBudget: %v", err)
+	}
+	onRetryCalled := false
+	pClk, err := New(Config{
+		MaxAttempts: 3,
+		BaseDelay:   10 * time.Second,
+		MaxDelay:    10 * time.Second,
+		Jitter:      JitterNone,
+		Budget:      budget,
+		OnRetry:     func(int, error, time.Duration) { onRetryCalled = true },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = pClk.Execute(ctx, func(context.Context) error { return errors.New("transient") })
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if onRetryCalled {
+		t.Fatal("OnRetry must not be called when delay >= remaining deadline")
+	}
+	if got := budget.Tokens(); got != 1 {
+		t.Fatalf("budget token must not be consumed when delay >= remaining deadline, got %v", got)
+	}
+
+	// Mid-flight context cancellation does not burn budget or call OnRetry.
+	cancelBudget, err := NewBudget(BudgetConfig{
+		MaxTokens:            1,
+		DisableFloorRefill:   true,
+		DisableSuccessRefill: true,
+		Clock:                clk,
+	})
+	if err != nil {
+		t.Fatalf("NewBudget: %v", err)
+	}
+	cancelOnRetry := false
+	pCancel, err := New(Config{
+		MaxAttempts: 3,
+		BaseDelay:   time.Millisecond,
+		MaxDelay:    5 * time.Millisecond,
+		Jitter:      JitterNone,
+		Budget:      cancelBudget,
+		OnRetry:     func(int, error, time.Duration) { cancelOnRetry = true },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	midCtx, midCancel := context.WithCancel(context.Background())
+	err = pCancel.Execute(midCtx, func(context.Context) error {
+		midCancel()
+		return errors.New("transient error during cancel")
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on mid-flight cancel, got %v", err)
+	}
+	if cancelOnRetry {
+		t.Fatal("OnRetry must not be called on mid-flight context cancellation")
+	}
+	if got := cancelBudget.Tokens(); got != 1 {
+		t.Fatalf("budget token must not be consumed on mid-flight cancel, got %v", got)
 	}
 }

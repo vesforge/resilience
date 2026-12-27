@@ -3,6 +3,7 @@
 package retry
 
 import (
+	"math"
 	"sync"
 	"time"
 
@@ -12,15 +13,27 @@ import (
 // BudgetConfig configures a token-bucket Budget shared across retries or hedges.
 type BudgetConfig struct {
 	// MaxTokens is the bucket capacity and initial balance. Defaults to 100.
+	// Values strictly between 0 and 1.0 are rejected because a single token
+	// could never be consumed.
 	MaxTokens float64
 
 	// RefillPerSuccess adds tokens for each successful operation (for example 0.1
-	// caps retries at roughly 10% of successful traffic). Defaults to 0.1.
+	// caps retries at roughly 10% of successful traffic). Defaults to 0.1 unless
+	// DisableSuccessRefill is true.
 	RefillPerSuccess float64
 
+	// DisableSuccessRefill disables token refills on RecordSuccess even when
+	// RefillPerSuccess is 0.
+	DisableSuccessRefill bool
+
 	// MinTokensPerSec sets a time-based floor refill rate so low-traffic services
-	// can still perform minimal retries. Defaults to 1.0.
+	// can still perform minimal retries. Defaults to 1.0 unless
+	// DisableFloorRefill is true.
 	MinTokensPerSec float64
+
+	// DisableFloorRefill disables time-based floor refills even when
+	// MinTokensPerSec is 0.
+	DisableFloorRefill bool
 
 	// Clock abstracts time access. Defaults to core.RealClock{}.
 	Clock core.Clock
@@ -37,22 +50,29 @@ type Budget struct {
 
 // NewBudget creates and validates a Budget.
 func NewBudget(cfg BudgetConfig) (*Budget, error) {
-	if cfg.MaxTokens < 0 {
-		return nil, core.InvalidConfigf("budget max tokens must be non-negative")
+	if math.IsNaN(cfg.MaxTokens) || math.IsInf(cfg.MaxTokens, 0) || cfg.MaxTokens < 0 {
+		return nil, core.InvalidConfigf("budget max tokens must be finite and non-negative, got %v", cfg.MaxTokens)
 	}
-	if cfg.RefillPerSuccess < 0 {
-		return nil, core.InvalidConfigf("budget refill per success must be non-negative")
+	if cfg.MaxTokens > 0 && cfg.MaxTokens < 1.0 {
+		return nil, core.InvalidConfigf("budget max tokens must be 0 (default) or >= 1.0, got %v", cfg.MaxTokens)
 	}
-	if cfg.MinTokensPerSec < 0 {
-		return nil, core.InvalidConfigf("budget min tokens per sec must be non-negative")
+	if math.IsNaN(cfg.RefillPerSuccess) || math.IsInf(cfg.RefillPerSuccess, 0) || cfg.RefillPerSuccess < 0 {
+		return nil, core.InvalidConfigf("budget refill per success must be finite and non-negative, got %v", cfg.RefillPerSuccess)
+	}
+	if math.IsNaN(cfg.MinTokensPerSec) || math.IsInf(cfg.MinTokensPerSec, 0) || cfg.MinTokensPerSec < 0 {
+		return nil, core.InvalidConfigf("budget min tokens per sec must be finite and non-negative, got %v", cfg.MinTokensPerSec)
 	}
 	if cfg.MaxTokens == 0 {
 		cfg.MaxTokens = 100
 	}
-	if cfg.RefillPerSuccess == 0 {
+	if cfg.DisableSuccessRefill {
+		cfg.RefillPerSuccess = 0
+	} else if cfg.RefillPerSuccess == 0 {
 		cfg.RefillPerSuccess = 0.1
 	}
-	if cfg.MinTokensPerSec == 0 {
+	if cfg.DisableFloorRefill {
+		cfg.MinTokensPerSec = 0
+	} else if cfg.MinTokensPerSec == 0 {
 		cfg.MinTokensPerSec = 1.0
 	}
 	if cfg.Clock == nil {

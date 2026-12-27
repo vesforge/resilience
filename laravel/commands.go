@@ -31,13 +31,13 @@ func (cmd *statusCommand) Run(_ context.Context, c *console.Console) error {
 		rows := make([][]string, 0, len(cmd.pkg.breakers))
 		for _, name := range sortedKeys(cmd.pkg.breakers) {
 			cb := cmd.pkg.breakers[name]
-			counts := cb.Counts()
+			state, counts := cb.Snapshot()
 			rows = append(rows, []string{
 				name,
-				cb.State().String(),
-				strconv.FormatUint(uint64(counts.Requests), 10),
-				strconv.FormatUint(uint64(counts.TotalFailures), 10),
-				strconv.FormatUint(uint64(counts.ConsecutiveFailures), 10),
+				state.String(),
+				strconv.FormatUint(counts.Requests, 10),
+				strconv.FormatUint(counts.TotalFailures, 10),
+				strconv.FormatUint(counts.ConsecutiveFailures, 10),
 			})
 		}
 		c.Table([]string{"Breaker", "State", "Requests", "Failures", "Consecutive Failures"}, rows)

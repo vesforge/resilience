@@ -39,6 +39,24 @@ func TestExecuteAndDoTimeout(t *testing.T) {
 		t.Fatalf("zero budget failed: %v", err)
 	}
 
+	// Negative budget fails immediately with core.ErrTimeout without invoking fn.
+	called := false
+	err = Execute(context.Background(), -time.Millisecond, func(context.Context) error {
+		called = true
+		return nil
+	})
+	if called || !errors.Is(err, core.ErrTimeout) {
+		t.Fatalf("negative budget: got called=%v err=%v, want false/ErrTimeout", called, err)
+	}
+
+	// WithBudget records core.ErrTimeout as context cause.
+	causeCtx, causeCancel := WithBudget(context.Background(), 15*time.Millisecond)
+	defer causeCancel()
+	<-causeCtx.Done()
+	if !errors.Is(context.Cause(causeCtx), core.ErrTimeout) {
+		t.Fatalf("expected context.Cause ErrTimeout, got %v", context.Cause(causeCtx))
+	}
+
 	// Local timeout wraps core.ErrTimeout.
 	err = Execute(context.Background(), 20*time.Millisecond, func(ctx context.Context) error {
 		<-ctx.Done()

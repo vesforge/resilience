@@ -62,6 +62,18 @@ func (b *Bulkhead) InFlight() int {
 	return len(b.sem)
 }
 
+// TryAcquire attempts to claim a concurrency slot without waiting.
+// When ok is true, the returned release function is idempotent.
+func (b *Bulkhead) TryAcquire() (release func(), ok bool) {
+	select {
+	case b.sem <- struct{}{}:
+		return b.makeRelease(), true
+	default:
+		b.notifyReject()
+		return nil, false
+	}
+}
+
 // Acquire claims a concurrency slot, waiting up to MaxWait if configured.
 // The returned release function is idempotent and safe to call multiple times.
 func (b *Bulkhead) Acquire(ctx context.Context) (release func(), err error) {
@@ -118,6 +130,9 @@ func (b *Bulkhead) notifyReject() {
 
 // Execute acquires a slot, runs fn, and releases the slot on return or panic.
 func (b *Bulkhead) Execute(ctx context.Context, fn func(context.Context) error) error {
+	if b == nil {
+		return fn(ctx)
+	}
 	release, err := b.Acquire(ctx)
 	if err != nil {
 		return err

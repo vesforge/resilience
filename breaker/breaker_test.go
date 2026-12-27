@@ -3,6 +3,7 @@ package breaker
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,10 +25,6 @@ func (c *fakeClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.now
-}
-
-func (c *fakeClock) Since(t time.Time) time.Duration {
-	return c.Now().Sub(t)
 }
 
 func (c *fakeClock) Advance(d time.Duration) {
@@ -205,7 +202,11 @@ func TestBreakerInvalidConfigAndConcurrentStress(t *testing.T) {
 }
 
 func TestBreakerPanicRecordsFailure(t *testing.T) {
-	b, err := New(Config{FailureThreshold: 1})
+	b, err := New(Config{
+		FailureThreshold: 1,
+		// Allowlist classifier that ignores unrelated errors.
+		IsFailure: func(err error) bool { return errors.Is(err, errUpstream) },
+	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -216,6 +217,125 @@ func TestBreakerPanicRecordsFailure(t *testing.T) {
 		})
 	}()
 	if b.State() != StateOpen {
-		t.Fatalf("expected open after panic, got %v", b.State())
+		t.Fatalf("expected open after panic even with allowlist IsFailure, got %v", b.State())
+	}
+}
+
+var errUpstream = errors.New("upstream")
+
+func TestBreakerHardeningRegressions(t *testing.T) {
+	// Reject NaN and Inf FailureRatio.
+	for _, r := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if _, err := New(Config{FailureRatio: r}); !errors.Is(err, core.ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for FailureRatio=%v, got %v", r, err)
+		}
+	}
+
+	// Read-only State(), Counts(), and Snapshot() must not fire OnStateChange.
+	clk := newFakeClock()
+	var stateChanges atomic.Int32
+	b, err := New(Config{
+		FailureThreshold: 1,
+		OpenTimeout:      10 * time.Second,
+		Clock:            clk,
+		OnStateChange: func(_ string, _, _ State) {
+			stateChanges.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_ = b.Execute(context.Background(), func(context.Context) error { return errors.New("fail") })
+	if got := stateChanges.Load(); got != 1 {
+		t.Fatalf("expected 1 transition to open, got %d", got)
+	}
+	clk.Advance(10 * time.Second)
+	st, counts := b.Snapshot()
+	if st != StateHalfOpen || counts.Requests != 0 {
+		t.Fatalf("Snapshot got (%v, %+v), want (half-open, zero counts)", st, counts)
+	}
+	if b.State() != StateHalfOpen || b.Counts().Requests != 0 {
+		t.Fatal("State/Counts mismatch with Snapshot")
+	}
+	if got := stateChanges.Load(); got != 1 {
+		t.Fatalf("read-only State/Counts/Snapshot must not fire OnStateChange, got %d", got)
+	}
+
+	// FailureRatio evaluates against completed requests, not in-flight Requests.
+	rb, err := New(Config{
+		FailureRatio: 0.5,
+		MinRequests:  2,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	inFlightDone, err := rb.Allow()
+	if err != nil {
+		t.Fatalf("in-flight Allow: %v", err)
+	}
+	defer inFlightDone(nil)
+	// 1 completed failure + 1 in-flight = Requests:2, completed:1 < MinRequests:2 -> stay closed.
+	_ = rb.Execute(context.Background(), func(context.Context) error { return errors.New("fail") })
+	if rb.State() != StateClosed {
+		t.Fatalf("expected closed with only 1 completed request, got %v", rb.State())
+	}
+	// 2nd completed request (success) -> 1/2 = 0.5 >= 0.5? No, only failure triggers shouldTripLocked.
+	// Another failure -> 2 failures / 3 completed >= 0.5 -> open.
+	_ = rb.Execute(context.Background(), func(context.Context) error { return nil })
+	_ = rb.Execute(context.Background(), func(context.Context) error { return errors.New("fail2") })
+	if rb.State() != StateOpen {
+		t.Fatalf("expected open after 2/3 completed failures, got %v", rb.State())
+	}
+
+	// Custom IsFailure returning false treats non-nil error as benign success.
+	benignErr := errors.New("not found")
+	cb, err := New(Config{
+		FailureThreshold: 2,
+		OpenTimeout:      time.Second,
+		SuccessThreshold: 1,
+		Clock:            clk,
+		IsFailure:        func(err error) bool { return errors.Is(err, errUpstream) },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_ = cb.Execute(context.Background(), func(context.Context) error { return errUpstream })
+	_ = cb.Execute(context.Background(), func(context.Context) error { return benignErr })
+	if cb.Counts().ConsecutiveFailures != 0 {
+		t.Fatalf("expected benign error to reset ConsecutiveFailures, got %d", cb.Counts().ConsecutiveFailures)
+	}
+	// Trip open, advance to half-open, then benign error closes breaker.
+	_ = cb.Execute(context.Background(), func(context.Context) error { return errUpstream })
+	_ = cb.Execute(context.Background(), func(context.Context) error { return errUpstream })
+	clk.Advance(time.Second)
+	_ = cb.Execute(context.Background(), func(context.Context) error { return benignErr })
+	if cb.State() != StateClosed {
+		t.Fatalf("expected benign error in HalfOpen to close breaker, got %v", cb.State())
+	}
+
+	// Custom allowlist IsFailure + context.Canceled must NOT reset ConsecutiveFailures or close HalfOpen.
+	_ = cb.Execute(context.Background(), func(context.Context) error { return errUpstream })
+	_ = cb.Execute(context.Background(), func(context.Context) error { return context.Canceled })
+	if cb.Counts().ConsecutiveFailures != 1 {
+		t.Fatalf("context.Canceled must not reset ConsecutiveFailures, got %d", cb.Counts().ConsecutiveFailures)
+	}
+	_ = cb.Execute(context.Background(), func(context.Context) error { return errUpstream })
+	if cb.State() != StateOpen {
+		t.Fatalf("expected breaker to open after 2nd upstream failure following cancel, got %v", cb.State())
+	}
+	clk.Advance(time.Second)
+	_ = cb.Execute(context.Background(), func(context.Context) error { return context.Canceled })
+	if cb.State() != StateHalfOpen {
+		t.Fatalf("context.Canceled in HalfOpen must not close breaker, got %v", cb.State())
+	}
+
+	// Nil receiver Execute executes fn directly.
+	var nilBreaker *Breaker
+	called := false
+	if err := nilBreaker.Execute(context.Background(), func(context.Context) error {
+		called = true
+		return nil
+	}); err != nil || !called {
+		t.Fatalf("nilBreaker.Execute got err=%v called=%v", err, called)
 	}
 }
