@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -229,6 +230,15 @@ func TestDoWithDiscardPanicAndBudgetRecovery(t *testing.T) {
 	})
 	if bErr != nil || bVal != "refilled-hedge" || bCalls.Load() != 2 {
 		t.Fatalf("expected refilled hedge to win, got (%q, %v) calls=%d", bVal, bErr, bCalls.Load())
+	}
+
+	// runtime.Goexit inside hedged fn must return an error, not false success.
+	_, goexitErr := Do(context.Background(), h, func(context.Context) (string, error) {
+		runtime.Goexit()
+		return "", nil
+	})
+	if goexitErr == nil {
+		t.Fatal("expected error when hedged attempt calls runtime.Goexit")
 	}
 
 	// Panicking OnHedge propagates cleanly without wedging caller.

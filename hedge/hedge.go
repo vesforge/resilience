@@ -4,6 +4,7 @@ package hedge
 
 import (
 	"context"
+	"errors"
 	"math"
 	"time"
 
@@ -97,13 +98,17 @@ func DoWithDiscard[T any](ctx context.Context, h *Hedger, fn func(context.Contex
 	launch := func() {
 		go func() {
 			var res result[T]
+			normal := false
 			defer func() {
 				if r := recover(); r != nil {
 					res = result[T]{panicked: true, panicVal: r}
+				} else if !normal {
+					res = result[T]{err: errors.New("resilience: hedged attempt exited abnormally")}
 				}
 				results <- res
 			}()
 			val, err := fn(hedgeCtx)
+			normal = true
 			res = result[T]{val: val, err: err}
 		}()
 	}

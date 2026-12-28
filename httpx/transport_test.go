@@ -806,6 +806,89 @@ func TestTransportPhase3Regressions(t *testing.T) {
 			t.Fatalf("expected 429 then local ErrBulkheadFull unrecorded, got drop prob %v", dp)
 		}
 	})
+
+	t.Run("bulkhead wait deadline unrecords throttle and negative timeouts fail closed", func(t *testing.T) {
+		th, _ := throttle.New(throttle.Config{Window: time.Minute, Buckets: 6, K: 1.1, MinRequests: 1})
+		bh, _ := bulkhead.New(bulkhead.Config{MaxConcurrent: 1, MaxWait: 5 * time.Second})
+		release, ok := bh.TryAcquire()
+		if !ok {
+			t.Fatal("expected bulkhead slot")
+		}
+		defer release()
+
+		tr := NewTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			t.Fatal("backend must not be called while waiting on bulkhead")
+			return nil, nil
+		}), WithThrottle(th), WithBulkhead(bh), WithTotalTimeout(20*time.Millisecond))
+		req, _ := http.NewRequest(http.MethodGet, "https://example.com/bh-timeout", nil)
+		if _, err := tr.RoundTrip(req); !errors.Is(err, core.ErrTimeout) {
+			t.Fatalf("expected ErrTimeout on bulkhead wait deadline, got %v", err)
+		}
+		if dp := th.DropProbability(); dp != 0 {
+			t.Fatalf("expected bulkhead wait timeout unrecorded from throttle, got %v", dp)
+		}
+
+		// Negative TotalTimeout and PerAttemptTimeout fail closed immediately.
+		trNegTotal := NewTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			t.Fatal("backend must not be called for negative TotalTimeout")
+			return nil, nil
+		}), WithTotalTimeout(-time.Second))
+		reqNT, _ := http.NewRequest(http.MethodGet, "https://example.com/neg-total", nil)
+		if _, err := trNegTotal.RoundTrip(reqNT); !errors.Is(err, core.ErrTimeout) {
+			t.Fatalf("expected ErrTimeout for negative TotalTimeout, got %v", err)
+		}
+		trNegAttempt := NewTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			t.Fatal("backend must not be called for negative PerAttemptTimeout")
+			return nil, nil
+		}), WithPerAttemptTimeout(-time.Second))
+		reqNA, _ := http.NewRequest(http.MethodGet, "https://example.com/neg-attempt", nil)
+		if _, err := trNegAttempt.RoundTrip(reqNA); !errors.Is(err, core.ErrTimeout) {
+			t.Fatalf("expected ErrTimeout for negative PerAttemptTimeout, got %v", err)
+		}
+	})
+
+	t.Run("ErrDelayExceedsDeadline skips blocking drainAndClose", func(t *testing.T) {
+		var bodyClosed atomic.Bool
+		blockRelease := make(chan struct{})
+		defer close(blockRelease)
+		rp, _ := retry.New(retry.Config{MaxAttempts: 2, BaseDelay: time.Millisecond})
+		tr := NewTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			hdr := make(http.Header)
+			hdr.Set("Retry-After", "30")
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Header:     hdr,
+				Body:       &blockingReadCloseBody{release: blockRelease, closed: &bodyClosed},
+			}, nil
+		}), WithRetry(rp), WithTotalTimeout(5*time.Second))
+
+		start := time.Now()
+		req, _ := http.NewRequest(http.MethodGet, "https://example.com/fail-fast", nil)
+		if _, err := tr.RoundTrip(req); !errors.Is(err, core.ErrTimeout) {
+			t.Fatalf("expected ErrTimeout, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("expected fail-fast without draining stalled body, took %v", elapsed)
+		}
+		if !bodyClosed.Load() {
+			t.Fatal("expected response body closed")
+		}
+	})
+}
+
+type blockingReadCloseBody struct {
+	release chan struct{}
+	closed  *atomic.Bool
+}
+
+func (b *blockingReadCloseBody) Read([]byte) (int, error) {
+	<-b.release
+	return 0, io.EOF
+}
+
+func (b *blockingReadCloseBody) Close() error {
+	b.closed.Store(true)
+	return nil
 }
 
 type uncomparableDeadlineErr struct{ tag []string }

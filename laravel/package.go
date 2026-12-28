@@ -108,10 +108,10 @@ func New(cfg Config) *Package {
 
 	for name, profile := range cfg.Clients {
 		var opts []httpx.Option
-		if profile.TotalTimeout > 0 {
+		if profile.TotalTimeout != 0 {
 			opts = append(opts, httpx.WithTotalTimeout(profile.TotalTimeout))
 		}
-		if profile.PerAttemptTimeout > 0 {
+		if profile.PerAttemptTimeout != 0 {
 			opts = append(opts, httpx.WithPerAttemptTimeout(profile.PerAttemptTimeout))
 		}
 		if profile.RetryNonIdempotent {

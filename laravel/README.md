@@ -1,6 +1,12 @@
 # vesforge/resilience/laravel
 
-Thin [Laravel Go](https://go.laravel.com) (`v0.7.0`) adapter sub-module for `vesforge/resilience`.
+Thin [Laravel Go](https://go.laravel.com) (`v0.7.0`, Go 1.27+) adapter sub-module for `vesforge/resilience`.
+
+## Install
+
+```bash
+go get github.com/vesforge/resilience/laravel
+```
 
 ## Features
 

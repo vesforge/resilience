@@ -280,6 +280,42 @@ func TestProtectMiddleware(t *testing.T) {
 		}
 	})
 
+	t.Run("client-canceled request does not close HalfOpen breaker and negative timeout fails closed", func(t *testing.T) {
+		cb, err := breaker.New(breaker.Config{
+			FailureThreshold:  1,
+			OpenTimeout:       10 * time.Millisecond,
+			HalfOpenMaxProbes: 1,
+		})
+		if err != nil {
+			t.Fatalf("breaker.New: %v", err)
+		}
+		_ = cb.Execute(context.Background(), func(context.Context) error { return errors.New("boom") })
+		time.Sleep(15 * time.Millisecond)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		r := httptest.NewRequest(http.MethodGet, "/cancel", nil).WithContext(ctx)
+		mw := Protect{Breaker: cb}
+		resp := mw.Handle(web.NewRequest(r), func(*web.Request) *web.Response {
+			return &web.Response{Status: 499}
+		})
+		if resp.Status != 499 {
+			t.Fatalf("expected 499 preserved, got %d", resp.Status)
+		}
+		if cb.State() == breaker.StateClosed {
+			t.Fatal("expected client-canceled request not to close HalfOpen breaker")
+		}
+
+		mwNeg := Protect{Timeout: -time.Second}
+		respNeg := mwNeg.Handle(newReq(), func(*web.Request) *web.Response {
+			t.Fatal("next must not run when Protect.Timeout < 0")
+			return &web.Response{Status: http.StatusOK}
+		})
+		if respNeg.Status != http.StatusGatewayTimeout {
+			t.Fatalf("expected 504 for negative Protect.Timeout, got %d", respNeg.Status)
+		}
+	})
+
 	t.Run("bulkhead rejection does not trip or close custom IsFailure breaker", func(t *testing.T) {
 		errUpstream := errors.New("upstream")
 		cb, err := breaker.New(breaker.Config{

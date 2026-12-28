@@ -61,6 +61,9 @@ func (m Protect) Handle(r *web.Request, next web.Next) *web.Response {
 	}
 
 	parentCtx := r.Context()
+	if m.Timeout < 0 {
+		return plainError(http.StatusGatewayTimeout, "gateway timeout")
+	}
 	if m.Timeout > 0 {
 		tCtx, cancel := timeout.WithBudget(parentCtx, m.Timeout)
 		defer cancel()
@@ -74,6 +77,9 @@ func (m Protect) Handle(r *web.Request, next web.Next) *web.Response {
 		}
 		if resp != nil && resp.Status >= http.StatusInternalServerError {
 			return resp, breaker.ForceFailure(errors.New("resilience: server error response"))
+		}
+		if errors.Is(parentCtx.Err(), context.Canceled) {
+			return resp, context.Canceled
 		}
 		return resp, nil
 	}

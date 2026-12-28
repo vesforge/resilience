@@ -206,6 +206,10 @@ func closeBody(body io.ReadCloser) {
 
 func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	origBody := req.Body
+	if t.cfg.totalTimeout < 0 {
+		closeBody(origBody)
+		return nil, core.ErrTimeout
+	}
 	parentCtx := req.Context()
 	ctx := parentCtx
 	var totalCancel context.CancelFunc
@@ -332,12 +336,19 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 				return nil, core.Permanent(cloneErr)
 			}
 
-			aResp, aErr := t.doAttempt(aReq, &backendAttempted)
+			reached := false
+			aResp, aErr := t.doAttempt(aReq, &reached)
+			if reached {
+				backendAttempted = true
+			}
 			if aErr != nil {
 				lastAttemptErr = aErr
-				if errors.Is(aErr, core.ErrCircuitOpen) || errors.Is(aErr, core.ErrBulkheadFull) {
+				if !reached || errors.Is(aErr, core.ErrCircuitOpen) || errors.Is(aErr, core.ErrBulkheadFull) {
 					lastErrWasLocal = true
-					return nil, core.Permanent(aErr)
+					if errors.Is(aErr, core.ErrCircuitOpen) || errors.Is(aErr, core.ErrBulkheadFull) {
+						return nil, core.Permanent(aErr)
+					}
+					return nil, aErr
 				}
 				lastErrWasLocal = false
 				backendFailed = true
@@ -384,7 +395,12 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 				err = nil
 			default:
 				if lastRetryableResp != nil {
-					drainAndClose(lastRetryableResp.Body)
+					if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+						cancelTotal()
+						closeBody(lastRetryableResp.Body)
+					} else {
+						drainAndClose(lastRetryableResp.Body)
+					}
 				}
 				var perm *core.PermanentError
 				if errors.As(err, &perm) && perm.Err != nil {
@@ -405,7 +421,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		resp, err = t.doAttempt(aReq, &backendAttempted)
 		lastAttemptErr = err
-		if err != nil && !errors.Is(err, core.ErrCircuitOpen) && !errors.Is(err, core.ErrBulkheadFull) {
+		if err != nil && backendAttempted && !errors.Is(err, core.ErrCircuitOpen) && !errors.Is(err, core.ErrBulkheadFull) {
 			backendFailed = true
 		}
 	}
@@ -495,6 +511,10 @@ func (t *transport) doAttempt(req *http.Request, backendAttempted *bool) (*http.
 }
 
 func (t *transport) roundTripWithTimeout(req *http.Request) (*http.Response, error) {
+	if t.cfg.perAttemptTimeout < 0 {
+		closeBody(req.Body)
+		return nil, core.ErrTimeout
+	}
 	parentCtx := req.Context()
 	attemptCtx := parentCtx
 	var attemptCancel context.CancelFunc

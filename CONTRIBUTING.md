@@ -12,3 +12,4 @@ Thank you for contributing!
    - `go vet ./...`
    - `go test -race -v ./...`
    - `golangci-lint run`
+   - `(cd laravel && go vet ./... && go test -race -v ./...)`
