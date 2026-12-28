@@ -27,9 +27,9 @@ jobs:
         run: go test -race -coverprofile=coverage.out -v ./...
 
       - name: Lint
-        uses: golangci/golangci-lint-action@v6
+        uses: golangci/golangci-lint-action@v7
         with:
-          version: v1.64
+          version: v2
 
       - name: Vulnerability Check
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
@@ -53,7 +53,7 @@ jobs:
         run: go vet ./...
 
       - name: Test
-        run: go test -race -v ./...
+        run: go test -race -count=1 -v ./...
 
       - name: Vulnerability Check
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

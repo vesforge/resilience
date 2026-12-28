@@ -353,3 +353,43 @@ func TestRetryAndBudgetHardeningRegressions(t *testing.T) {
 		t.Fatalf("budget token must not be consumed on mid-flight cancel, got %v", got)
 	}
 }
+
+func TestRetryPermanentAndBeforeSleepIsolation(t *testing.T) {
+	// Custom RetryIf must not override core.Permanent.
+	calls := 0
+	p, err := New(Config{
+		MaxAttempts: 3,
+		BaseDelay:   time.Millisecond,
+		RetryIf:     func(err error) bool { return err != nil },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	sentinel := errors.New("permanent boom")
+	err = p.Execute(context.Background(), func(context.Context) error {
+		calls++
+		return core.Permanent(sentinel)
+	})
+	if !errors.Is(err, sentinel) || calls != 1 {
+		t.Fatalf("expected Permanent to stop immediately (calls=1), got calls=%d err=%v", calls, err)
+	}
+
+	// Outer WithBeforeSleep must not leak into nested retry.Do.
+	outerSleeps := 0
+	innerSleeps := 0
+	pOuter, _ := New(Config{MaxAttempts: 2, BaseDelay: time.Millisecond, Jitter: JitterNone})
+	pInner, _ := New(Config{MaxAttempts: 2, BaseDelay: time.Millisecond, Jitter: JitterNone})
+	ctx := WithBeforeSleep(context.Background(), func(int, time.Duration) { outerSleeps++ })
+	_, _ = Do(ctx, pOuter, func(fnCtx context.Context) (int, error) {
+		innerCtx := WithBeforeSleep(fnCtx, func(int, time.Duration) { innerSleeps++ })
+		return Do(innerCtx, pInner, func(context.Context) (int, error) {
+			return 0, errors.New("inner fail")
+		})
+	})
+	if outerSleeps != 1 {
+		t.Fatalf("expected outer beforeSleep called once (not leaked into inner), got %d", outerSleeps)
+	}
+	if innerSleeps != 2 {
+		t.Fatalf("expected inner beforeSleep called twice (once per outer attempt), got %d", innerSleeps)
+	}
+}

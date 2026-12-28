@@ -191,3 +191,41 @@ func TestAdaptiveHardeningRegressions(t *testing.T) {
 		t.Fatalf("nilThrottle.Execute got err=%v called=%v", err, called)
 	}
 }
+
+func TestAdaptiveUnrecordTokenAcrossWindowRotation(t *testing.T) {
+	clk := newFakeClock()
+	th, err := New(Config{
+		Name:        "rot",
+		K:           2,
+		Window:      10 * time.Second,
+		Buckets:     10,
+		MinRequests: 1,
+		Clock:       clk,
+		RandFloat64: func() float64 { return 0.99 },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	tok, ok := th.AllowToken()
+	if !ok {
+		t.Fatal("expected initial AllowToken true")
+	}
+
+	// Rotate completely past the original bucket and record active traffic in the new window.
+	clk.Advance(15 * time.Second)
+	for i := 0; i < 4; i++ {
+		if _, ok := th.AllowToken(); !ok {
+			t.Fatalf("unexpected drop at i=%d", i)
+		}
+		th.Record(false)
+	}
+	before := th.DropProbability()
+
+	// Unrecording expired token must NOT decrement the fresh active bucket.
+	th.UnrecordToken(tok)
+	after := th.DropProbability()
+	if after != before {
+		t.Fatalf("expired UnrecordToken mutated fresh bucket: before=%v after=%v", before, after)
+	}
+}

@@ -320,6 +320,39 @@ func TestProtectMiddleware(t *testing.T) {
 			t.Fatalf("bulkhead rejection in HalfOpen must not close breaker, got %v", cb.State())
 		}
 	})
+
+	t.Run("custom allowlist IsFailure still trips on 500 and 504 timeout", func(t *testing.T) {
+		errUpstream := errors.New("custom-upstream")
+		cb, err := breaker.New(breaker.Config{
+			FailureThreshold: 1,
+			OpenTimeout:      time.Minute,
+			IsFailure:        func(err error) bool { return errors.Is(err, errUpstream) },
+		})
+		if err != nil {
+			t.Fatalf("breaker.New: %v", err)
+		}
+		mw500 := Protect{Breaker: cb}
+		resp := mw500.Handle(newReq(), func(_ *web.Request) *web.Response {
+			return &web.Response{Status: http.StatusInternalServerError}
+		})
+		if resp.Status != http.StatusInternalServerError || cb.State() != breaker.StateOpen {
+			t.Fatalf("expected 500 to trip allowlist breaker open, got status=%d state=%v", resp.Status, cb.State())
+		}
+
+		cb2, _ := breaker.New(breaker.Config{
+			FailureThreshold: 1,
+			OpenTimeout:      time.Minute,
+			IsFailure:        func(err error) bool { return errors.Is(err, errUpstream) },
+		})
+		mwTO := Protect{Breaker: cb2, Timeout: 15 * time.Millisecond}
+		respTO := mwTO.Handle(newReq(), func(r *web.Request) *web.Response {
+			<-r.Context().Done()
+			return &web.Response{Status: http.StatusOK}
+		})
+		if respTO.Status != http.StatusGatewayTimeout || cb2.State() != breaker.StateOpen {
+			t.Fatalf("expected 504 timeout to trip allowlist breaker open, got status=%d state=%v", respTO.Status, cb2.State())
+		}
+	})
 }
 
 func TestPackageCopyCollisionAndNilSafety(t *testing.T) {

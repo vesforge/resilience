@@ -133,12 +133,23 @@ func (p *Policy) Execute(ctx context.Context, fn func(context.Context) error) er
 	return err
 }
 
+type beforeSleepKey struct{}
+
+// WithBeforeSleep attaches a callback invoked immediately before each retry backoff sleep.
+func WithBeforeSleep(ctx context.Context, fn func(attempt int, delay time.Duration)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, beforeSleepKey{}, fn)
+}
+
 // Do runs fn according to policy p and returns its typed value.
 func Do[T any](ctx context.Context, p *Policy, fn func(context.Context) (T, error)) (T, error) {
 	var zero T
 	if p == nil {
 		return fn(ctx)
 	}
+	beforeSleep, _ := ctx.Value(beforeSleepKey{}).(func(int, time.Duration))
 
 	var lastErr error
 	for attempt := 1; attempt <= p.cfg.MaxAttempts; attempt++ {
@@ -146,7 +157,11 @@ func Do[T any](ctx context.Context, p *Policy, fn func(context.Context) (T, erro
 			return zero, err
 		}
 
-		val, err := fn(ctx)
+		fnCtx := ctx
+		if beforeSleep != nil {
+			fnCtx = context.WithValue(ctx, beforeSleepKey{}, nil)
+		}
+		val, err := fn(fnCtx)
 		if err == nil {
 			p.cfg.Budget.RecordSuccess()
 			return val, nil
@@ -156,7 +171,7 @@ func Do[T any](ctx context.Context, p *Policy, fn func(context.Context) (T, erro
 		}
 		lastErr = err
 
-		if !p.cfg.RetryIf(err) {
+		if core.IsPermanent(err) || !p.cfg.RetryIf(err) {
 			return zero, err
 		}
 		if attempt == p.cfg.MaxAttempts {
@@ -170,11 +185,14 @@ func Do[T any](ctx context.Context, p *Policy, fn func(context.Context) (T, erro
 		if deadline, ok := ctx.Deadline(); ok {
 			remaining := time.Until(deadline)
 			if remaining <= 0 || delay >= remaining {
-				return zero, context.DeadlineExceeded
+				return zero, fmt.Errorf("resilience: retry delay exceeds deadline: %w", context.DeadlineExceeded)
 			}
 		}
 		if p.cfg.Budget != nil && !p.cfg.Budget.TryConsume() {
 			return zero, fmt.Errorf("%w: %w", core.ErrBudgetExhausted, lastErr)
+		}
+		if beforeSleep != nil {
+			beforeSleep(attempt, delay)
 		}
 		if p.cfg.OnRetry != nil {
 			p.cfg.OnRetry(attempt, err, delay)

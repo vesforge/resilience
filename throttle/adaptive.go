@@ -57,6 +57,7 @@ type Adaptive struct {
 	mu          sync.Mutex
 	buckets     []bucket
 	currentIdx  int
+	bucketSeq   uint64
 	lastAdvance time.Time
 }
 
@@ -114,6 +115,13 @@ func (a *Adaptive) Name() string {
 // Allow evaluates whether a request should proceed and records it in the window.
 // When false is returned, the caller must not invoke the backend or Record.
 func (a *Adaptive) Allow() bool {
+	_, ok := a.AllowToken()
+	return ok
+}
+
+// AllowToken evaluates whether a request should proceed and returns a bucket token
+// so UnrecordToken can roll back the exact bucket that recorded the request.
+func (a *Adaptive) AllowToken() (uint64, bool) {
 	now := a.cfg.Clock.Now()
 	a.mu.Lock()
 	a.advanceLocked(now)
@@ -121,8 +129,9 @@ func (a *Adaptive) Allow() bool {
 	prob := a.probability(reqs, accepts)
 	if prob <= 0 {
 		a.buckets[a.currentIdx].requests++
+		tok := a.bucketSeq
 		a.mu.Unlock()
-		return true
+		return tok, true
 	}
 	a.mu.Unlock()
 
@@ -132,6 +141,7 @@ func (a *Adaptive) Allow() bool {
 	a.mu.Lock()
 	a.advanceLocked(now)
 	a.buckets[a.currentIdx].requests++
+	tok := a.bucketSeq
 	cb := a.cfg.OnDrop
 	name := a.cfg.Name
 	a.mu.Unlock()
@@ -139,7 +149,7 @@ func (a *Adaptive) Allow() bool {
 	if dropped && cb != nil {
 		cb(name, prob)
 	}
-	return !dropped
+	return tok, !dropped
 }
 
 // Record records whether an allowed request was accepted by the backend.
@@ -184,6 +194,26 @@ func (a *Adaptive) DropProbability() float64 {
 	return a.probability(reqs, accepts)
 }
 
+// UnrecordToken removes one previously allowed request from the exact bucket
+// identified by token if that bucket is still inside the active window.
+func (a *Adaptive) UnrecordToken(token uint64) {
+	if a == nil {
+		return
+	}
+	now := a.cfg.Clock.Now()
+	a.mu.Lock()
+	a.advanceLocked(now)
+	n := uint64(len(a.buckets))
+	if token <= a.bucketSeq && a.bucketSeq-token < n {
+		stepsBack := int(a.bucketSeq - token)
+		idx := (a.currentIdx - stepsBack + len(a.buckets)) % len(a.buckets)
+		if a.buckets[idx].requests > 0 {
+			a.buckets[idx].requests--
+		}
+	}
+	a.mu.Unlock()
+}
+
 // Execute runs fn if allowed by the adaptive throttler and records its result.
 func (a *Adaptive) Execute(ctx context.Context, fn func(context.Context) error) error {
 	if a == nil {
@@ -192,12 +222,13 @@ func (a *Adaptive) Execute(ctx context.Context, fn func(context.Context) error) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !a.Allow() {
+	tok, ok := a.AllowToken()
+	if !ok {
 		return core.ErrThrottled
 	}
 	err := fn(ctx)
 	if errors.Is(err, context.Canceled) {
-		a.Unrecord()
+		a.UnrecordToken(tok)
 		return err
 	}
 	a.Record(err == nil)
@@ -213,12 +244,13 @@ func Do[T any](ctx context.Context, a *Adaptive, fn func(context.Context) (T, er
 	if err := ctx.Err(); err != nil {
 		return zero, err
 	}
-	if !a.Allow() {
+	tok, ok := a.AllowToken()
+	if !ok {
 		return zero, core.ErrThrottled
 	}
 	val, err := fn(ctx)
 	if errors.Is(err, context.Canceled) {
-		a.Unrecord()
+		a.UnrecordToken(tok)
 		return zero, err
 	}
 	a.Record(err == nil)
@@ -253,12 +285,14 @@ func (a *Adaptive) advanceLocked(now time.Time) {
 			a.buckets[i] = bucket{}
 		}
 		a.currentIdx = 0
+		a.bucketSeq += uint64(steps)
 		a.lastAdvance = now
 		return
 	}
 	for i := int64(0); i < steps; i++ {
 		a.currentIdx = (a.currentIdx + 1) % len(a.buckets)
 		a.buckets[a.currentIdx] = bucket{}
+		a.bucketSeq++
 	}
 	a.lastAdvance = a.lastAdvance.Add(time.Duration(steps) * a.bucketSize)
 }

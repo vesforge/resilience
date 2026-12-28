@@ -339,3 +339,79 @@ func TestBreakerHardeningRegressions(t *testing.T) {
 		t.Fatalf("nilBreaker.Execute got err=%v called=%v", err, called)
 	}
 }
+
+func TestBreakerForceFailureAndCallbackPanics(t *testing.T) {
+	clk := newFakeClock()
+	errAllowed := errors.New("allowlisted")
+	cb, err := New(Config{
+		FailureThreshold:  1,
+		OpenTimeout:       time.Second,
+		HalfOpenMaxProbes: 1,
+		Clock:             clk,
+		IsFailure:         func(err error) bool { return errors.Is(err, errAllowed) },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// ForceFailure overrides custom allowlist IsFailure.
+	_ = cb.Execute(context.Background(), func(context.Context) error {
+		return ForceFailure(errors.New("opaque 500"))
+	})
+	if cb.State() != StateOpen {
+		t.Fatalf("expected ForceFailure to open allowlist breaker, got %v", cb.State())
+	}
+
+	// Panic inside IsFailure in HalfOpen must release slot and reopen breaker.
+	panicToggle := true
+	cb2, _ := New(Config{
+		FailureThreshold:  1,
+		OpenTimeout:       time.Second,
+		HalfOpenMaxProbes: 1,
+		Clock:             clk,
+		IsFailure: func(err error) bool {
+			if panicToggle && err != nil && err.Error() == "trigger-is-failure-panic" {
+				panic("isFailure boom")
+			}
+			return errors.Is(err, errAllowed)
+		},
+	})
+	_ = cb2.Execute(context.Background(), func(context.Context) error { return errAllowed })
+	clk.Advance(time.Second)
+	func() {
+		defer func() { _ = recover() }()
+		_ = cb2.Execute(context.Background(), func(context.Context) error { return errors.New("trigger-is-failure-panic") })
+	}()
+	if cb2.State() != StateOpen {
+		t.Fatalf("expected panic in IsFailure to reopen HalfOpen breaker, got %v", cb2.State())
+	}
+	panicToggle = false
+	clk.Advance(time.Second)
+	if err := cb2.Execute(context.Background(), func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("expected HalfOpen probe slot released after IsFailure panic, got %v", err)
+	}
+
+	// Panic inside OnStateChange on Open->HalfOpen must not leak probe slot.
+	panicOSC := true
+	cb3, _ := New(Config{
+		FailureThreshold:  1,
+		OpenTimeout:       time.Second,
+		HalfOpenMaxProbes: 1,
+		Clock:             clk,
+		OnStateChange: func(_ string, from, to State) {
+			if panicOSC && from == StateOpen && to == StateHalfOpen {
+				panic("osc boom")
+			}
+		},
+	})
+	_ = cb3.Execute(context.Background(), func(context.Context) error { return errAllowed })
+	clk.Advance(time.Second)
+	func() {
+		defer func() { _ = recover() }()
+		_ = cb3.Execute(context.Background(), func(context.Context) error { return nil })
+	}()
+	panicOSC = false
+	if err := cb3.Execute(context.Background(), func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("expected HalfOpen probe slot released after OnStateChange panic, got %v", err)
+	}
+}

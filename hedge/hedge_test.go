@@ -169,3 +169,52 @@ func TestHedgePanicRecoveryDiscardAndExecute(t *testing.T) {
 		t.Fatalf("nil Execute: %v", err)
 	}
 }
+
+func TestDoWithDiscardPanicAndBudgetRecovery(t *testing.T) {
+	// Panicking discard must not crash the process.
+	h, err := New(Config{Delay: 5 * time.Millisecond, MaxHedges: 1})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	release := make(chan struct{})
+	var calls atomic.Int32
+	val, err := DoWithDiscard(context.Background(), h, func(context.Context) (string, error) {
+		if calls.Add(1) == 1 {
+			<-release
+			return "late", nil
+		}
+		return "fast", nil
+	}, func(string) {
+		panic("discard boom")
+	})
+	close(release)
+	if err != nil || val != "fast" {
+		t.Fatalf("got (%q, %v), want (fast, nil)", val, err)
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	// Panicking OnHedge propagates cleanly without wedging caller.
+	hPanic, err := New(Config{
+		Delay:     5 * time.Millisecond,
+		MaxHedges: 1,
+		OnHedge:   func(int) { panic("on-hedge boom") },
+	})
+	if err != nil {
+		t.Fatalf("New hPanic: %v", err)
+	}
+	var caught atomic.Bool
+	func() {
+		defer func() {
+			if r := recover(); r == "on-hedge boom" {
+				caught.Store(true)
+			}
+		}()
+		_, _ = Do(context.Background(), hPanic, func(ctx context.Context) (string, error) {
+			<-ctx.Done()
+			return "", ctx.Err()
+		})
+	}()
+	if !caught.Load() {
+		t.Fatal("expected OnHedge panic to propagate")
+	}
+}

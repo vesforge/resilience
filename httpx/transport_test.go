@@ -265,7 +265,7 @@ func TestTransportBodyLifecycleAndStreamingTimeouts(t *testing.T) {
 	}
 
 	// bufferRequestBody handles math.MaxInt64 without overflow.
-	buf, fits, err := bufferRequestBody(io.NopCloser(bytes.NewBufferString("abc")), math.MaxInt64)
+	buf, fits, err := bufferRequestBody(context.Background(), io.NopCloser(bytes.NewBufferString("abc")), math.MaxInt64)
 	if err != nil || !fits || string(buf) != "abc" {
 		t.Fatalf("bufferRequestBody(MaxInt64) got (%q, %v, %v)", string(buf), fits, err)
 	}
@@ -477,6 +477,235 @@ func TestTransportRound2Regressions(t *testing.T) {
 		t.Fatal("expected cancel to run even when ReadCloser.Close panics")
 	}
 }
+
+func TestTransportPhase3Regressions(t *testing.T) {
+	t.Run("custom allowlist IsFailure still trips on HTTP 500", func(t *testing.T) {
+		errAllowed := errors.New("allowlisted")
+		cb, err := breaker.New(breaker.Config{
+			FailureThreshold: 1,
+			OpenTimeout:      time.Minute,
+			IsFailure:        func(err error) bool { return errors.Is(err, errAllowed) },
+		})
+		if err != nil {
+			t.Fatalf("breaker.New: %v", err)
+		}
+		tr := NewTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusInternalServerError, Header: make(http.Header), Body: http.NoBody}, nil
+		}), WithBreaker(cb))
+		req, _ := http.NewRequest(http.MethodGet, "https://example.com/500", nil)
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		_ = resp.Body.Close()
+		if cb.State() != breaker.StateOpen {
+			t.Fatalf("expected HTTP 500 to trip allowlist breaker open, got %v", cb.State())
+		}
+	})
+
+	t.Run("retryable response body closed before backoff sleep", func(t *testing.T) {
+		var bodyClosedBeforeSleep atomic.Bool
+		var body *countCloseBody
+		rp, err := retry.New(retry.Config{
+			MaxAttempts: 2,
+			BaseDelay:   30 * time.Millisecond,
+			Jitter:      retry.JitterNone,
+			OnRetry: func(int, error, time.Duration) {
+				if body != nil && body.closes.Load() > 0 {
+					bodyClosedBeforeSleep.Store(true)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("retry.New: %v", err)
+		}
+		var calls atomic.Int32
+		tr := NewTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			if calls.Add(1) == 1 {
+				body = &countCloseBody{Reader: bytes.NewBufferString("busy")}
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: body}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+		}), WithRetry(rp))
+		req, _ := http.NewRequest(http.MethodGet, "https://example.com/retry-close", nil)
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("RoundTrip: %v", err)
+		}
+		_ = resp.Body.Close()
+		if !bodyClosedBeforeSleep.Load() {
+			t.Fatal("expected lastRetryableResp.Body to be closed before retry sleep")
+		}
+	})
+
+	t.Run("local ErrCircuitOpen does not penalize adaptive throttle", func(t *testing.T) {
+		cb, _ := breaker.New(breaker.Config{FailureThreshold: 1, OpenTimeout: time.Minute})
+		_ = cb.Execute(context.Background(), func(context.Context) error { return errors.New("boom") })
+		th, _ := throttle.New(throttle.Config{K: 2, MinRequests: 1})
+		tr := NewTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			t.Fatal("should not call backend when breaker is open")
+			return nil, nil
+		}), WithBreaker(cb), WithThrottle(th))
+		for range 5 {
+			req, _ := http.NewRequest(http.MethodGet, "https://example.com/open", nil)
+			if _, err := tr.RoundTrip(req); !errors.Is(err, core.ErrCircuitOpen) {
+				t.Fatalf("expected ErrCircuitOpen, got %v", err)
+			}
+		}
+		if p := th.DropProbability(); p != 0 {
+			t.Fatalf("expected local ErrCircuitOpen not to raise drop probability, got %v", p)
+		}
+	})
+
+	t.Run("downstream context.DeadlineExceeded before TotalTimeout not wrapped as ErrTimeout", func(t *testing.T) {
+		tr := NewTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, context.DeadlineExceeded
+		}), WithTotalTimeout(5*time.Second))
+		req, _ := http.NewRequest(http.MethodGet, "https://example.com/ds-deadline", nil)
+		_, err := tr.RoundTrip(req)
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, core.ErrTimeout) {
+			t.Fatalf("expected raw context.DeadlineExceeded without core.ErrTimeout wrap, got %v", err)
+		}
+	})
+
+	t.Run("OutcomeFailure does not credit retry budget", func(t *testing.T) {
+		budget, _ := retry.NewBudget(retry.BudgetConfig{
+			MaxTokens:          10,
+			RefillPerSuccess:   5,
+			DisableFloorRefill: true,
+		})
+		if !budget.TryConsume() {
+			t.Fatal("expected TryConsume to succeed")
+		}
+		rp, _ := retry.New(retry.Config{MaxAttempts: 2, BaseDelay: time.Millisecond, Budget: budget})
+		tr := NewTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusNotImplemented, Header: make(http.Header), Body: http.NoBody}, nil
+		}), WithRetry(rp), WithStatusClassifier(func(code int) Outcome {
+			if code == http.StatusNotImplemented {
+				return OutcomeFailure
+			}
+			return OutcomeAccept
+		}))
+		before := budget.Tokens()
+		req, _ := http.NewRequest(http.MethodGet, "https://example.com/501", nil)
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotImplemented {
+			t.Fatalf("expected 501, got %d", resp.StatusCode)
+		}
+		if after := budget.Tokens(); after > before {
+			t.Fatalf("OutcomeFailure must not credit retry budget: before=%v after=%v", before, after)
+		}
+	})
+
+	t.Run("TotalTimeout wraps ErrTimeout when retry delay exceeds remaining budget", func(t *testing.T) {
+		rp, _ := retry.New(retry.Config{MaxAttempts: 3, BaseDelay: 500 * time.Millisecond, Jitter: retry.JitterNone})
+		tr := NewTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}), WithTotalTimeout(200*time.Millisecond), WithPerAttemptTimeout(40*time.Millisecond), WithRetry(rp))
+		req, _ := http.NewRequest(http.MethodGet, "https://example.com/budget", nil)
+		_, err := tr.RoundTrip(req)
+		if !errors.Is(err, core.ErrTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected core.ErrTimeout wrapping context.DeadlineExceeded, got %v", err)
+		}
+	})
+
+	t.Run("stale OutcomeRetryableAccept does not hide subsequent timeout from throttle", func(t *testing.T) {
+		th, err := throttle.New(throttle.Config{
+			Window:      time.Minute,
+			Buckets:     6,
+			K:           1.1,
+			MinRequests: 1,
+		})
+		if err != nil {
+			t.Fatalf("throttle.New: %v", err)
+		}
+		var attempt atomic.Int32
+		rp, _ := retry.New(retry.Config{MaxAttempts: 2, BaseDelay: time.Millisecond, Jitter: retry.JitterNone})
+		tr := NewTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if attempt.Add(1) == 1 {
+				return &http.Response{StatusCode: http.StatusTooManyRequests, Header: make(http.Header), Body: http.NoBody}, nil
+			}
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}),
+			WithThrottle(th),
+			WithRetry(rp),
+			WithPerAttemptTimeout(25*time.Millisecond),
+			WithStatusClassifier(func(code int) Outcome {
+				if code == http.StatusTooManyRequests {
+					return OutcomeRetryableAccept
+				}
+				return OutcomeAccept
+			}),
+		)
+		req, _ := http.NewRequest(http.MethodGet, "https://example.com/429-then-timeout", nil)
+		if _, err := tr.RoundTrip(req); !errors.Is(err, core.ErrTimeout) {
+			t.Fatalf("expected ErrTimeout on second attempt, got %v", err)
+		}
+		if dp := th.DropProbability(); dp == 0 {
+			t.Fatalf("expected timeout after 429 to be recorded as throttle failure (DropProbability > 0), got %v", dp)
+		}
+	})
+
+	t.Run("custom RetryIf cannot retry OutcomeFailure or leak body", func(t *testing.T) {
+		var calls atomic.Int32
+		rp, _ := retry.New(retry.Config{
+			MaxAttempts: 3,
+			BaseDelay:   time.Millisecond,
+			RetryIf:     func(err error) bool { return err != nil },
+		})
+		tr := NewTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return &http.Response{StatusCode: http.StatusNotImplemented, Header: make(http.Header), Body: http.NoBody}, nil
+		}), WithRetry(rp), WithStatusClassifier(func(int) Outcome { return OutcomeFailure }))
+		req, _ := http.NewRequest(http.MethodGet, "https://example.com/perm", nil)
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		_ = resp.Body.Close()
+		if calls.Load() != 1 {
+			t.Fatalf("expected OutcomeFailure not to retry under custom RetryIf, got %d calls", calls.Load())
+		}
+	})
+
+	t.Run("bufferRequestBody propagates Read panic cleanly", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic from Read to propagate to caller")
+			}
+		}()
+		_, _, _ = bufferRequestBody(ctx, panicReadBody{}, 1024)
+	})
+
+	t.Run("clone error before backend call unrecords throttle token", func(t *testing.T) {
+		th, _ := throttle.New(throttle.Config{Window: time.Minute, Buckets: 6, K: 1.1, MinRequests: 1})
+		rp, _ := retry.New(retry.Config{MaxAttempts: 2, BaseDelay: time.Millisecond})
+		tr := NewTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		}), WithThrottle(th), WithRetry(rp))
+		req, _ := http.NewRequest(http.MethodGet, "https://example.com/clone-fail", bytes.NewBufferString("x"))
+		req.GetBody = func() (io.ReadCloser, error) { return nil, errors.New("clone failed") }
+		if _, err := tr.RoundTrip(req); err == nil {
+			t.Fatal("expected clone error")
+		}
+		if dp := th.DropProbability(); dp != 0 {
+			t.Fatalf("expected local clone error unrecorded from throttle (DropProbability == 0), got %v", dp)
+		}
+	})
+}
+
+type panicReadBody struct{}
+
+func (panicReadBody) Read([]byte) (int, error) { panic("read boom") }
+func (panicReadBody) Close() error             { return nil }
 
 type panicCloseBody struct{}
 

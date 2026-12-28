@@ -91,13 +91,14 @@ func (b *Budget) RecordSuccess() {
 	if b == nil {
 		return
 	}
+	now := b.cfg.Clock.Now()
 	b.mu.Lock()
-	b.refillTimeLocked(b.cfg.Clock.Now())
+	defer b.mu.Unlock()
+	b.refillTimeLocked(now)
 	b.tokens += b.cfg.RefillPerSuccess
 	if b.tokens > b.cfg.MaxTokens {
 		b.tokens = b.cfg.MaxTokens
 	}
-	b.mu.Unlock()
 }
 
 // TryConsume refills time-based tokens and attempts to withdraw one token.
@@ -105,9 +106,10 @@ func (b *Budget) TryConsume() bool {
 	if b == nil {
 		return true
 	}
+	now := b.cfg.Clock.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.refillTimeLocked(b.cfg.Clock.Now())
+	b.refillTimeLocked(now)
 	if b.tokens < 1.0 {
 		return false
 	}
@@ -120,9 +122,10 @@ func (b *Budget) Tokens() float64 {
 	if b == nil {
 		return 0
 	}
+	now := b.cfg.Clock.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.refillTimeLocked(b.cfg.Clock.Now())
+	b.refillTimeLocked(now)
 	return b.tokens
 }
 

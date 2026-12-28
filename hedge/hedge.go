@@ -116,7 +116,10 @@ func DoWithDiscard[T any](ctx context.Context, h *Hedger, fn func(context.Contex
 			for i := 0; i < remaining; i++ {
 				res := <-results
 				if res.err == nil && !res.panicked {
-					discard(res.val)
+					func() {
+						defer func() { _ = recover() }()
+						discard(res.val)
+					}()
 				}
 			}
 		}()
@@ -125,7 +128,15 @@ func DoWithDiscard[T any](ctx context.Context, h *Hedger, fn func(context.Contex
 	launched := 1
 	completed := 0
 	hedgesStarted := 0
+	ticks := 0
 	var lastErr error
+	drained := false
+	defer func() {
+		if !drained {
+			cancel()
+			drain(launched - completed)
+		}
+	}()
 
 	launch()
 
@@ -145,35 +156,41 @@ func DoWithDiscard[T any](ctx context.Context, h *Hedger, fn func(context.Contex
 			completed++
 			if res.panicked {
 				cancel()
+				drained = true
 				drain(launched - completed)
 				panic(res.panicVal)
 			}
 			if res.err == nil {
 				cancel()
+				drained = true
 				drain(launched - completed)
 				h.cfg.Budget.RecordSuccess()
 				return res.val, nil
 			}
 			lastErr = res.err
 		case <-timer.C:
+			ticks++
 			if hedgesStarted < h.cfg.MaxHedges && (h.cfg.Budget == nil || h.cfg.Budget.TryConsume()) {
-				hedgesStarted++
-				launched++
+				nextHedge := hedgesStarted + 1
 				if h.cfg.OnHedge != nil {
-					h.cfg.OnHedge(hedgesStarted)
+					h.cfg.OnHedge(nextHedge)
 				}
+				hedgesStarted = nextHedge
+				launched++
 				launch()
-				if hedgesStarted < h.cfg.MaxHedges {
-					timer.Reset(h.cfg.Delay)
-				}
+			}
+			if ticks < h.cfg.MaxHedges && hedgesStarted < h.cfg.MaxHedges {
+				timer.Reset(h.cfg.Delay)
 			}
 		case <-ctx.Done():
 			cancel()
+			drained = true
 			drain(launched - completed)
 			return zero, ctx.Err()
 		}
 	}
 
+	drained = true
 	if lastErr != nil {
 		return zero, lastErr
 	}

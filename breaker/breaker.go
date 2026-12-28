@@ -192,6 +192,22 @@ func (b *Breaker) Allow() (done func(err error), err error) {
 	return done, err
 }
 
+type forcedFailureError struct {
+	err error
+}
+
+func (e *forcedFailureError) Error() string { return e.err.Error() }
+func (e *forcedFailureError) Unwrap() error { return e.err }
+
+// ForceFailure marks err as an unconditional breaker failure even when
+// a custom Config.IsFailure allowlist is configured.
+func ForceFailure(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &forcedFailureError{err: err}
+}
+
 func (b *Breaker) allow() (done func(err error), fail func(), err error) {
 	now := b.cfg.Clock.Now()
 	b.mu.Lock()
@@ -217,7 +233,21 @@ func (b *Breaker) allow() (done func(err error), fail func(), err error) {
 	b.counts.Requests++
 	b.mu.Unlock()
 	if cb != nil {
-		cb()
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					if state == StateHalfOpen {
+						b.mu.Lock()
+						if gen == b.generation && b.halfOpenInFlight > 0 {
+							b.halfOpenInFlight--
+						}
+						b.mu.Unlock()
+					}
+					panic(r)
+				}
+			}()
+			cb()
+		}()
 	}
 
 	var once sync.Once
@@ -283,7 +313,25 @@ func Do[T any](ctx context.Context, b *Breaker, fn func(context.Context) (T, err
 
 func (b *Breaker) afterRequest(gen uint64, wasHalfOpen bool, opErr error, forceFailure bool) {
 	now := b.cfg.Clock.Now()
-	isFailure := forceFailure || b.cfg.IsFailure(opErr)
+	var ff *forcedFailureError
+	isFailure := forceFailure || errors.As(opErr, &ff)
+
+	var (
+		hasPanic bool
+		panicVal any
+	)
+	if !isFailure {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					hasPanic = true
+					panicVal = r
+					isFailure = true
+				}
+			}()
+			isFailure = b.cfg.IsFailure(opErr)
+		}()
+	}
 
 	b.mu.Lock()
 	// Always release half-open probe slot if still in the same generation.
@@ -294,6 +342,9 @@ func (b *Breaker) afterRequest(gen uint64, wasHalfOpen bool, opErr error, forceF
 	var cb func()
 	if gen != b.generation {
 		b.mu.Unlock()
+		if hasPanic {
+			panic(panicVal)
+		}
 		return
 	}
 
@@ -321,6 +372,9 @@ func (b *Breaker) afterRequest(gen uint64, wasHalfOpen bool, opErr error, forceF
 
 	if cb != nil {
 		cb()
+	}
+	if hasPanic {
+		panic(panicVal)
 	}
 }
 

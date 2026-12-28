@@ -3,6 +3,7 @@ package resilience
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -26,7 +27,9 @@ type Protect struct {
 	// Wait deadline expiration responds with 504 Gateway Timeout.
 	Bulkhead *bulkhead.Bulkhead
 
-	// Timeout bounds handler execution time. When exceeded locally, Protect
+	// Timeout bounds buffered handler execution time. The timeout context is
+	// canceled when Handle returns (so streaming/proxy responses must manage
+	// their own upstream context deadline). When exceeded locally, Protect
 	// returns 504 Gateway Timeout.
 	Timeout time.Duration
 }
@@ -67,10 +70,10 @@ func (m Protect) Handle(r *web.Request, next web.Next) *web.Response {
 	run := func(ctx context.Context) (*web.Response, error) {
 		resp := next(r)
 		if m.Timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) && parentCtx.Err() == nil {
-			return plainError(http.StatusGatewayTimeout, "gateway timeout"), context.DeadlineExceeded
+			return plainError(http.StatusGatewayTimeout, "gateway timeout"), breaker.ForceFailure(fmt.Errorf("%w: %w", core.ErrTimeout, context.DeadlineExceeded))
 		}
 		if resp != nil && resp.Status >= http.StatusInternalServerError {
-			return resp, errors.New("resilience: server error response")
+			return resp, breaker.ForceFailure(errors.New("resilience: server error response"))
 		}
 		return resp, nil
 	}
