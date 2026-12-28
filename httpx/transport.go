@@ -240,6 +240,8 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	var throttleTok uint64
+	throttleSettled := false
+	backendAttempted := false
 	if t.cfg.throttle != nil {
 		var allowed bool
 		throttleTok, allowed = t.cfg.throttle.AllowToken()
@@ -248,6 +250,11 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			cancelTotal()
 			return nil, core.ErrThrottled
 		}
+		defer func() {
+			if !throttleSettled && !backendAttempted {
+				t.cfg.throttle.UnrecordToken(throttleTok)
+			}
+		}()
 	}
 
 	canRetry := t.cfg.retry != nil && t.isRetryableRequest(req)
@@ -257,6 +264,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if t.cfg.breaker != nil && t.cfg.breaker.State() == breaker.StateOpen {
 			closeBody(origBody)
 			if t.cfg.throttle != nil {
+				throttleSettled = true
 				t.cfg.throttle.UnrecordToken(throttleTok)
 			}
 			cancelTotal()
@@ -267,6 +275,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		buffered, canRetry, err = bufferRequestBody(ctx, origBody, t.cfg.maxReplayBodyBytes)
 		if err != nil {
 			if t.cfg.throttle != nil {
+				throttleSettled = true
 				t.cfg.throttle.UnrecordToken(throttleTok)
 			}
 			cancelTotal()
@@ -296,7 +305,8 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	var err error
 	var lastStatusOutcome Outcome
 	var lastAttemptErr error
-	backendAttempted := false
+	backendFailed := false
+	lastErrWasLocal := false
 	if canRetry {
 		var lastRetryableResp *http.Response
 		var finalFailureResp *http.Response
@@ -308,16 +318,17 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 		})
 
-		resp, err = retry.Do(retryCtx, t.cfg.retry, func(context.Context) (*http.Response, error) {
+		resp, err = retry.Do(retryCtx, t.cfg.retry, func(rCtx context.Context) (*http.Response, error) {
 			attemptNum++
 			lastStatusOutcome = OutcomeAccept
 			if lastRetryableResp != nil {
 				drainAndClose(lastRetryableResp.Body)
 				lastRetryableResp = nil
 			}
-			aReq, cloneErr := cloneAttemptRequest(ctx, req, attemptBody, getBody, attemptNum)
+			aReq, cloneErr := cloneAttemptRequest(rCtx, req, attemptBody, getBody, attemptNum)
 			if cloneErr != nil {
 				lastAttemptErr = cloneErr
+				lastErrWasLocal = true
 				return nil, core.Permanent(cloneErr)
 			}
 
@@ -325,20 +336,28 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			if aErr != nil {
 				lastAttemptErr = aErr
 				if errors.Is(aErr, core.ErrCircuitOpen) || errors.Is(aErr, core.ErrBulkheadFull) {
+					lastErrWasLocal = true
 					return nil, core.Permanent(aErr)
 				}
+				lastErrWasLocal = false
+				backendFailed = true
 				return nil, aErr
 			}
 
+			lastErrWasLocal = false
 			outcome := t.cfg.classifier(aResp.StatusCode)
 			lastStatusOutcome = outcome
 			if outcome == OutcomeFailure {
+				backendFailed = true
 				finalFailureResp = aResp
 				se := &statusError{resp: aResp, outcome: outcome}
 				lastAttemptErr = se
 				return nil, core.Permanent(se)
 			}
 			if outcome == OutcomeRetryableFailure || outcome == OutcomeRetryableAccept {
+				if outcome == OutcomeRetryableFailure {
+					backendFailed = true
+				}
 				lastRetryableResp = aResp
 				se := &statusError{
 					resp:       aResp,
@@ -378,6 +397,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if cloneErr != nil {
 			closeBody(attemptBody)
 			if t.cfg.throttle != nil {
+				throttleSettled = true
 				t.cfg.throttle.UnrecordToken(throttleTok)
 			}
 			cancelTotal()
@@ -385,13 +405,16 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		resp, err = t.doAttempt(aReq, &backendAttempted)
 		lastAttemptErr = err
+		if err != nil && !errors.Is(err, core.ErrCircuitOpen) && !errors.Is(err, core.ErrBulkheadFull) {
+			backendFailed = true
+		}
 	}
 
 	if t.cfg.throttle != nil {
+		throttleSettled = true
 		switch {
 		case errors.Is(err, context.Canceled),
-			err != nil && !backendAttempted,
-			lastStatusOutcome == OutcomeRetryableAccept && errors.Is(err, context.DeadlineExceeded):
+			err != nil && !backendFailed && (!backendAttempted || lastErrWasLocal || lastStatusOutcome == OutcomeRetryableAccept):
 			t.cfg.throttle.UnrecordToken(throttleTok)
 		case err == nil && resp != nil:
 			outcome := t.cfg.classifier(resp.StatusCode)
@@ -404,10 +427,8 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		cancelTotal()
 		budgetExhausted := errors.Is(ctx.Err(), context.DeadlineExceeded) ||
-			(errors.Is(err, context.DeadlineExceeded) &&
-				!errors.Is(err, core.ErrRetriesExhausted) &&
-				!errors.Is(err, core.ErrBudgetExhausted) &&
-				(err != lastAttemptErr || errors.Is(lastAttemptErr, core.ErrTimeout)))
+			errors.Is(err, retry.ErrDelayExceedsDeadline) ||
+			(errors.Is(err, context.DeadlineExceeded) && errors.Is(lastAttemptErr, core.ErrTimeout))
 		if t.cfg.totalTimeout > 0 && (totalTightened || errors.Is(context.Cause(ctx), core.ErrTimeout)) &&
 			!errors.Is(err, core.ErrTimeout) &&
 			budgetExhausted &&
@@ -518,10 +539,13 @@ func (t *transport) isRetryableRequest(req *http.Request) bool {
 	}
 }
 
+// When ctx can be canceled or expire, body.Close may be invoked concurrently to unblock stalled reads.
 func bufferRequestBody(ctx context.Context, body io.ReadCloser, limit int64) ([]byte, bool, error) {
-	if err := ctx.Err(); err != nil {
-		_ = body.Close()
-		return nil, false, err
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			_ = body.Close()
+			return nil, false, err
+		}
 	}
 	readLimit := limit
 	if limit < math.MaxInt64 {
@@ -539,6 +563,11 @@ func bufferRequestBody(ctx context.Context, body io.ReadCloser, limit int64) ([]
 		}
 		_ = body.Close()
 		return buf, true, nil
+	}
+
+	var closeOnce sync.Once
+	closeBodyOnce := func() {
+		closeOnce.Do(func() { _ = body.Close() })
 	}
 
 	type readResult struct {
@@ -561,21 +590,21 @@ func bufferRequestBody(ctx context.Context, body io.ReadCloser, limit int64) ([]
 	select {
 	case res := <-ch:
 		if res.panicked {
-			_ = body.Close()
+			closeBodyOnce()
 			panic(res.panicVal)
 		}
 		if res.err != nil {
-			_ = body.Close()
+			closeBodyOnce()
 			return nil, false, res.err
 		}
 		if limit < math.MaxInt64 && int64(len(res.buf)) > limit {
 			return res.buf, false, nil
 		}
-		_ = body.Close()
+		closeBodyOnce()
 		return res.buf, true, nil
 	case <-ctx.Done():
 		// Closing body unblocks stalled reads on pipes/sockets when ctx expires.
-		_ = body.Close()
+		closeBodyOnce()
 		return nil, false, ctx.Err()
 	}
 }

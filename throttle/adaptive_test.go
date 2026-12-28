@@ -228,4 +228,30 @@ func TestAdaptiveUnrecordTokenAcrossWindowRotation(t *testing.T) {
 	if after != before {
 		t.Fatalf("expired UnrecordToken mutated fresh bucket: before=%v after=%v", before, after)
 	}
+
+	// Zero-value token must be ignored without mutating bucket 0.
+	th.UnrecordToken(0)
+	if th.DropProbability() != before {
+		t.Fatalf("UnrecordToken(0) must not mutate buckets: before=%v after=%v", before, th.DropProbability())
+	}
+
+	// Dropped AllowToken returns (0, false).
+	thDrop, err := New(Config{
+		Name:        "drop",
+		K:           2,
+		Window:      10 * time.Second,
+		Buckets:     10,
+		MinRequests: 1,
+		Clock:       clk,
+		RandFloat64: func() float64 { return 0.0 },
+	})
+	if err != nil {
+		t.Fatalf("New drop: %v", err)
+	}
+	if _, ok := thDrop.AllowToken(); !ok {
+		t.Fatal("expected first call allowed")
+	}
+	if dTok, dOK := thDrop.AllowToken(); dOK || dTok != 0 {
+		t.Fatalf("expected dropped AllowToken to return (0, false), got (%d, %v)", dTok, dOK)
+	}
 }

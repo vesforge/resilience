@@ -177,6 +177,7 @@ func TestDoWithDiscardPanicAndBudgetRecovery(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	release := make(chan struct{})
+	discarded := make(chan struct{})
 	var calls atomic.Int32
 	val, err := DoWithDiscard(context.Background(), h, func(context.Context) (string, error) {
 		if calls.Add(1) == 1 {
@@ -185,13 +186,50 @@ func TestDoWithDiscardPanicAndBudgetRecovery(t *testing.T) {
 		}
 		return "fast", nil
 	}, func(string) {
+		close(discarded)
 		panic("discard boom")
 	})
 	close(release)
 	if err != nil || val != "fast" {
 		t.Fatalf("got (%q, %v), want (fast, nil)", val, err)
 	}
-	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-discarded:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for discard callback")
+	}
+
+	// Budget exhausted on first tick must reset timer and fire hedge after refill.
+	refillBudget, err := retry.NewBudget(retry.BudgetConfig{
+		MaxTokens:            1,
+		MinTokensPerSec:      100, // 1 token per 10ms
+		DisableSuccessRefill: true,
+	})
+	if err != nil {
+		t.Fatalf("NewBudget refill: %v", err)
+	}
+	if !refillBudget.TryConsume() {
+		t.Fatal("expected consume on refillBudget")
+	}
+	hBudget, err := New(Config{
+		Delay:     8 * time.Millisecond,
+		MaxHedges: 2,
+		Budget:    refillBudget,
+	})
+	if err != nil {
+		t.Fatalf("New hBudget refill: %v", err)
+	}
+	var bCalls atomic.Int32
+	bVal, bErr := Do(context.Background(), hBudget, func(ctx context.Context) (string, error) {
+		if bCalls.Add(1) == 1 {
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		return "refilled-hedge", nil
+	})
+	if bErr != nil || bVal != "refilled-hedge" || bCalls.Load() != 2 {
+		t.Fatalf("expected refilled hedge to win, got (%q, %v) calls=%d", bVal, bErr, bCalls.Load())
+	}
 
 	// Panicking OnHedge propagates cleanly without wedging caller.
 	hPanic, err := New(Config{

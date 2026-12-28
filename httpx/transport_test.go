@@ -700,7 +700,118 @@ func TestTransportPhase3Regressions(t *testing.T) {
 			t.Fatalf("expected local clone error unrecorded from throttle (DropProbability == 0), got %v", dp)
 		}
 	})
+
+	t.Run("non-comparable DeadlineExceeded error and Permanent(DeadlineExceeded) do not panic or wrap ErrTimeout", func(t *testing.T) {
+		rp, _ := retry.New(retry.Config{MaxAttempts: 2, BaseDelay: time.Millisecond})
+		tr := NewTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, uncomparableDeadlineErr{tag: []string{"x"}}
+		}), WithTotalTimeout(2*time.Second), WithRetry(rp))
+		req, _ := http.NewRequest(http.MethodGet, "https://example.com/uncomp", nil)
+		_, err := tr.RoundTrip(req)
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, core.ErrTimeout) {
+			t.Fatalf("expected bare DeadlineExceeded (not ErrTimeout), got %v", err)
+		}
+
+		trPerm := NewTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, core.Permanent(context.DeadlineExceeded)
+		}), WithTotalTimeout(2*time.Second), WithRetry(rp))
+		req2, _ := http.NewRequest(http.MethodGet, "https://example.com/perm-dl", nil)
+		_, err = trPerm.RoundTrip(req2)
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, core.ErrTimeout) {
+			t.Fatalf("expected Permanent(DeadlineExceeded) unwrapped without ErrTimeout, got %v", err)
+		}
+	})
+
+	t.Run("outer WithBeforeSleep does not leak into nested retry.Do", func(t *testing.T) {
+		var outerSleeps atomic.Int32
+		rp, _ := retry.New(retry.Config{MaxAttempts: 2, BaseDelay: time.Millisecond, Jitter: retry.JitterNone})
+		tr := NewTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var n int
+			_, _ = retry.Do(r.Context(), rp, func(context.Context) (int, error) {
+				n++
+				if n == 1 {
+					return 0, errors.New("inner transient")
+				}
+				return 1, nil
+			})
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		}), WithRetry(rp))
+		ctx := retry.WithBeforeSleep(context.Background(), func(int, time.Duration) {
+			outerSleeps.Add(1)
+		})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.com/no-leak", nil)
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("RoundTrip: %v", err)
+		}
+		_ = resp.Body.Close()
+		if outerSleeps.Load() != 0 {
+			t.Fatalf("expected outer WithBeforeSleep not invoked by nested retry.Do, got %d", outerSleeps.Load())
+		}
+	})
+
+	t.Run("panic in bufferRequestBody unrecords throttle and nil ctx is safe", func(t *testing.T) {
+		th, _ := throttle.New(throttle.Config{Window: time.Minute, Buckets: 6, K: 1.1, MinRequests: 1})
+		rp, _ := retry.New(retry.Config{MaxAttempts: 2, BaseDelay: time.Millisecond})
+		tr := NewTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		}), WithThrottle(th), WithRetry(rp))
+		req, _ := http.NewRequest(http.MethodGet, "https://example.com/panic-buf", panicReadBody{})
+		func() {
+			defer func() { _ = recover() }()
+			_, _ = tr.RoundTrip(req)
+		}()
+		if dp := th.DropProbability(); dp != 0 {
+			t.Fatalf("expected panic during bufferRequestBody unrecorded, got drop prob %v", dp)
+		}
+		// Direct nil-context bufferRequestBody must not panic.
+		//nolint:staticcheck // intentional nil-context defensive check
+		buf, ok, err := bufferRequestBody(nil, io.NopCloser(bytes.NewBufferString("hi")), 1024)
+		if err != nil || !ok || string(buf) != "hi" {
+			t.Fatalf("expected nil-ctx bufferRequestBody ok, got buf=%q ok=%v err=%v", string(buf), ok, err)
+		}
+	})
+
+	t.Run("OutcomeRetryableAccept followed by local ErrBulkheadFull unrecords throttle", func(t *testing.T) {
+		th, _ := throttle.New(throttle.Config{Window: time.Minute, Buckets: 6, K: 1.1, MinRequests: 1})
+		bh, _ := bulkhead.New(bulkhead.Config{MaxConcurrent: 1})
+		var holdRelease func()
+		rpSaturate, _ := retry.New(retry.Config{
+			MaxAttempts: 2,
+			BaseDelay:   time.Millisecond,
+			Jitter:      retry.JitterNone,
+			OnRetry: func(int, error, time.Duration) {
+				if r, ok := bh.TryAcquire(); ok {
+					holdRelease = r
+				}
+			},
+		})
+		tr := NewTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusTooManyRequests, Header: make(http.Header), Body: http.NoBody}, nil
+		}), WithThrottle(th), WithBulkhead(bh), WithRetry(rpSaturate), WithStatusClassifier(func(code int) Outcome {
+			if code == http.StatusTooManyRequests {
+				return OutcomeRetryableAccept
+			}
+			return DefaultStatusClassifier(code)
+		}))
+		req, _ := http.NewRequest(http.MethodGet, "https://example.com/429-bh", nil)
+		_, err := tr.RoundTrip(req)
+		if holdRelease != nil {
+			holdRelease()
+		}
+		if !errors.Is(err, core.ErrBulkheadFull) {
+			t.Fatalf("expected ErrBulkheadFull on attempt 2, got %v", err)
+		}
+		if dp := th.DropProbability(); dp != 0 {
+			t.Fatalf("expected 429 then local ErrBulkheadFull unrecorded, got drop prob %v", dp)
+		}
+	})
 }
+
+type uncomparableDeadlineErr struct{ tag []string }
+
+func (uncomparableDeadlineErr) Error() string { return "uncomparable deadline" }
+func (uncomparableDeadlineErr) Unwrap() error { return context.DeadlineExceeded }
 
 type panicReadBody struct{}
 

@@ -11,6 +11,10 @@ import (
 	"github.com/vesforge/resilience/core"
 )
 
+// ErrDelayExceedsDeadline is returned (wrapped with context.DeadlineExceeded)
+// when the computed retry delay would exceed the context deadline.
+var ErrDelayExceedsDeadline = errors.New("resilience: retry delay exceeds deadline")
+
 // JitterStrategy selects how randomization is applied to exponential backoff delays.
 type JitterStrategy int
 
@@ -185,7 +189,7 @@ func Do[T any](ctx context.Context, p *Policy, fn func(context.Context) (T, erro
 		if deadline, ok := ctx.Deadline(); ok {
 			remaining := time.Until(deadline)
 			if remaining <= 0 || delay >= remaining {
-				return zero, fmt.Errorf("resilience: retry delay exceeds deadline: %w", context.DeadlineExceeded)
+				return zero, fmt.Errorf("%w: %w", ErrDelayExceedsDeadline, context.DeadlineExceeded)
 			}
 		}
 		if p.cfg.Budget != nil && !p.cfg.Budget.TryConsume() {

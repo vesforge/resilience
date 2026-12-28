@@ -103,6 +103,7 @@ func New(cfg Config) (*Adaptive, error) {
 		cfg:         cfg,
 		bucketSize:  bucketSize,
 		buckets:     make([]bucket, cfg.Buckets),
+		bucketSeq:   1,
 		lastAdvance: cfg.Clock.Now(),
 	}, nil
 }
@@ -149,7 +150,10 @@ func (a *Adaptive) AllowToken() (uint64, bool) {
 	if dropped && cb != nil {
 		cb(name, prob)
 	}
-	return tok, !dropped
+	if dropped {
+		return 0, false
+	}
+	return tok, true
 }
 
 // Record records whether an allowed request was accepted by the backend.
@@ -197,7 +201,7 @@ func (a *Adaptive) DropProbability() float64 {
 // UnrecordToken removes one previously allowed request from the exact bucket
 // identified by token if that bucket is still inside the active window.
 func (a *Adaptive) UnrecordToken(token uint64) {
-	if a == nil {
+	if a == nil || token == 0 {
 		return
 	}
 	now := a.cfg.Clock.Now()
