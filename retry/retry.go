@@ -189,7 +189,7 @@ func Do[T any](ctx context.Context, p *Policy, fn func(context.Context) (T, erro
 		if deadline, ok := ctx.Deadline(); ok {
 			remaining := time.Until(deadline)
 			if remaining <= 0 || delay >= remaining {
-				return zero, fmt.Errorf("%w: %w", ErrDelayExceedsDeadline, context.DeadlineExceeded)
+				return zero, fmt.Errorf("%w: %w: %w", ErrDelayExceedsDeadline, context.DeadlineExceeded, lastErr)
 			}
 		}
 		if p.cfg.Budget != nil && !p.cfg.Budget.TryConsume() {

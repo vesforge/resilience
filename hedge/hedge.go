@@ -92,8 +92,9 @@ func DoWithDiscard[T any](ctx context.Context, h *Hedger, fn func(context.Contex
 	hedgeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	totalMax := 1 + h.cfg.MaxHedges
-	results := make(chan result[T], totalMax)
+	// Allocate a small buffer lazily; drain always consumes stragglers, so a huge
+	// MaxHedges never translates into a huge channel allocation.
+	results := make(chan result[T], min(1+h.cfg.MaxHedges, 8))
 
 	launch := func() {
 		go func() {
@@ -114,13 +115,13 @@ func DoWithDiscard[T any](ctx context.Context, h *Hedger, fn func(context.Contex
 	}
 
 	drain := func(remaining int) {
-		if discard == nil || remaining <= 0 {
+		if remaining <= 0 {
 			return
 		}
 		go func() {
 			for i := 0; i < remaining; i++ {
 				res := <-results
-				if res.err == nil && !res.panicked {
+				if discard != nil && res.err == nil && !res.panicked {
 					func() {
 						defer func() { _ = recover() }()
 						discard(res.val)

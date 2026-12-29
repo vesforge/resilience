@@ -44,6 +44,16 @@ func (m Protect) Handle(r *web.Request, next web.Next) *web.Response {
 		return plainError(http.StatusServiceUnavailable, "circuit breaker open")
 	}
 
+	parentCtx := r.Context()
+	if m.Timeout < 0 {
+		return plainError(http.StatusGatewayTimeout, "gateway timeout")
+	}
+	if m.Timeout > 0 {
+		tCtx, cancel := timeout.WithBudget(parentCtx, m.Timeout)
+		defer cancel()
+		r = r.WithHTTP(r.Request.WithContext(tCtx))
+	}
+
 	if m.Bulkhead != nil {
 		release, err := m.Bulkhead.Acquire(r.Context())
 		if err != nil {
@@ -60,26 +70,16 @@ func (m Protect) Handle(r *web.Request, next web.Next) *web.Response {
 		defer release()
 	}
 
-	parentCtx := r.Context()
-	if m.Timeout < 0 {
-		return plainError(http.StatusGatewayTimeout, "gateway timeout")
-	}
-	if m.Timeout > 0 {
-		tCtx, cancel := timeout.WithBudget(parentCtx, m.Timeout)
-		defer cancel()
-		r = r.WithHTTP(r.Request.WithContext(tCtx))
-	}
-
 	run := func(ctx context.Context) (*web.Response, error) {
 		resp := next(r)
 		if m.Timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) && parentCtx.Err() == nil {
 			return plainError(http.StatusGatewayTimeout, "gateway timeout"), breaker.ForceFailure(fmt.Errorf("%w: %w", core.ErrTimeout, context.DeadlineExceeded))
 		}
-		if resp != nil && resp.Status >= http.StatusInternalServerError {
-			return resp, breaker.ForceFailure(errors.New("resilience: server error response"))
-		}
 		if errors.Is(parentCtx.Err(), context.Canceled) {
 			return resp, context.Canceled
+		}
+		if resp != nil && resp.Status >= http.StatusInternalServerError {
+			return resp, breaker.ForceFailure(errors.New("resilience: server error response"))
 		}
 		return resp, nil
 	}

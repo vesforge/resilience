@@ -234,19 +234,22 @@ func (b *Breaker) allow() (done func(err error), fail func(), err error) {
 	b.mu.Unlock()
 	if cb != nil {
 		func() {
+			cbDone := false
 			defer func() {
-				if r := recover(); r != nil {
-					if state == StateHalfOpen {
-						b.mu.Lock()
-						if gen == b.generation && b.halfOpenInFlight > 0 {
-							b.halfOpenInFlight--
-						}
-						b.mu.Unlock()
+				r := recover()
+				if !cbDone && state == StateHalfOpen {
+					b.mu.Lock()
+					if gen == b.generation && b.halfOpenInFlight > 0 {
+						b.halfOpenInFlight--
 					}
+					b.mu.Unlock()
+				}
+				if r != nil {
 					panic(r)
 				}
 			}()
 			cb()
+			cbDone = true
 		}()
 	}
 
@@ -275,14 +278,19 @@ func (b *Breaker) Execute(ctx context.Context, fn func(context.Context) error) e
 		return err
 	}
 
+	completed := false
 	defer func() {
-		if r := recover(); r != nil {
-			fail()
+		r := recover()
+		if !completed {
+			fail() // also covers runtime.Goexit, where recover() is nil
+		}
+		if r != nil {
 			panic(r)
 		}
 	}()
 
 	err = fn(ctx)
+	completed = true
 	done(err)
 	return err
 }
@@ -299,14 +307,19 @@ func Do[T any](ctx context.Context, b *Breaker, fn func(context.Context) (T, err
 		return zero, err
 	}
 
+	completed := false
 	defer func() {
-		if r := recover(); r != nil {
-			fail()
+		r := recover()
+		if !completed {
+			fail() // also covers runtime.Goexit, where recover() is nil
+		}
+		if r != nil {
 			panic(r)
 		}
 	}()
 
 	val, err := fn(ctx)
+	completed = true
 	done(err)
 	return val, err
 }
@@ -322,18 +335,36 @@ func (b *Breaker) afterRequest(gen uint64, wasHalfOpen bool, opErr error, forceF
 	)
 	if !isFailure {
 		func() {
+			classified := false
 			defer func() {
-				if r := recover(); r != nil {
+				r := recover()
+				if r != nil {
 					hasPanic = true
 					panicVal = r
 					isFailure = true
+				} else if !classified {
+					// runtime.Goexit inside IsFailure: record a failure now,
+					// since execution will not return to this function.
+					b.recordOutcome(gen, wasHalfOpen, opErr, true, now)
 				}
 			}()
 			isFailure = b.cfg.IsFailure(opErr)
+			classified = true
 		}()
 	}
 
+	b.recordOutcome(gen, wasHalfOpen, opErr, isFailure, now)
+	if hasPanic {
+		panic(panicVal)
+	}
+}
+
+func (b *Breaker) recordOutcome(gen uint64, wasHalfOpen bool, opErr error, isFailure bool, now time.Time) {
 	b.mu.Lock()
+	// Roll over an expired closed-state window before the generation check.
+	if b.state == StateClosed && !b.expiry.IsZero() && !now.Before(b.expiry) {
+		b.toNewGenerationLocked(now)
+	}
 	// Always release half-open probe slot if still in the same generation.
 	if wasHalfOpen && gen == b.generation && b.halfOpenInFlight > 0 {
 		b.halfOpenInFlight--
@@ -342,9 +373,6 @@ func (b *Breaker) afterRequest(gen uint64, wasHalfOpen bool, opErr error, forceF
 	var cb func()
 	if gen != b.generation {
 		b.mu.Unlock()
-		if hasPanic {
-			panic(panicVal)
-		}
 		return
 	}
 
@@ -372,9 +400,6 @@ func (b *Breaker) afterRequest(gen uint64, wasHalfOpen bool, opErr error, forceF
 
 	if cb != nil {
 		cb()
-	}
-	if hasPanic {
-		panic(panicVal)
 	}
 }
 

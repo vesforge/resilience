@@ -14,6 +14,7 @@ All notable changes to `vesforge/resilience` are documented in this file.
 - `laravel`: `MaxReplayBodyBytes` and `StatusClassifier` fields on `ClientProfile`.
 
 ### Changed
+- `httpx`: Deferred request-body buffering into attempt 1 after bulkhead and circuit-breaker admission; read bodies in 32 KiB chunks and skipped buffering when `ContentLength > MaxReplayBodyBytes`; defined `WithMaxReplayBodyBytes(0)` as stream-once without retries; used `GetBody` only for retry attempts (`> 1`); memoized status classification to once per response; skipped `drainAndClose` drain for HTTP/2 and responses over 64 KiB with a 100 ms drain bound.
 - `core`: narrowed `Clock` interface to `Now() time.Time`.
 - `breaker`: widened `Counts` and threshold config fields from `uint32` to `uint64`; evaluated `FailureRatio` against completed requests; made `State`, `Counts`, and `Snapshot` strictly read-only; treated custom `IsFailure(err) == false` results as benign successes; clarified tumbling `Window` semantics.
 - `httpx`: placed `Bulkhead` outside `CircuitBreaker` so `ErrBulkheadFull` never trips breakers; kept `TotalTimeout` and `PerAttemptTimeout` contexts alive until `resp.Body.Close()`.
@@ -21,6 +22,9 @@ All notable changes to `vesforge/resilience` are documented in this file.
 - `laravel`: checked `Breaker` before `Bulkhead` in `Protect`; returned shallow `*http.Client` copies from `Client(name)`; mapped bulkhead wait `context.DeadlineExceeded` to HTTP `504`; used `breaker.Snapshot()` in `resilience:status`; preserved explicit registry entries on key collisions.
 
 ### Fixed
+- `breaker`: Fixed `halfOpenInFlight` leak on `runtime.Goexit` and added tumbling window rollover in `afterRequest`.
+- `hedge`: Capped results channel allocation to avoid `makechan` panics on huge `MaxHedges`.
+- `retry`, `httpx`, `laravel`: Wrapped `lastErr` in `ErrDelayExceedsDeadline`, failed fast on negative `PerAttemptTimeout`, checked `context.Canceled` before HTTP 5xx in `Protect`, and derived timeout contexts before `Bulkhead.Acquire`.
 - `breaker`, `laravel`: Added `breaker.ForceFailure` and applied it in `httpx` (5xx) and `laravel.Protect` (5xx and 504 timeout) so allowlist `IsFailure` predicates cannot mask server errors or timeouts; made `halfOpenInFlight` release panic-safe across `OnStateChange` and `IsFailure`.
 - `retry`: Enforced `core.IsPermanent` unconditionally before custom `RetryIf`, added `WithBeforeSleep` (cleared in nested `retry.Do` contexts), returned a distinct wrapped `context.DeadlineExceeded` when retry delay exceeds remaining deadline, and read `Clock.Now()` before locking with `defer b.mu.Unlock()` in `Budget`.
 - `httpx`: Checked `StateOpen` before buffering bodies, drained/closed retryable response bodies before backoff sleep, reset `lastStatusOutcome` per attempt, unrecorded local pre-backend errors (`!backendAttempted`) and `OutcomeRetryableAccept` timeouts from adaptive throttling, stopped crediting `Budget` on `OutcomeFailure`, preserved `core.ErrTimeout` when retry backoff exceeds `TotalTimeout`, and handled `bufferRequestBody` panics safely across goroutines.

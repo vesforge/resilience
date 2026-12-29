@@ -27,6 +27,7 @@ import (
 const (
 	defaultMaxReplayBodyBytes = 1 << 20 // 1 MiB
 	maxDrainResponseBytes     = 64 << 10
+	maxDrainDuration          = 100 * time.Millisecond
 )
 
 // Outcome classifies an HTTP response status code for resilience policies.
@@ -105,10 +106,12 @@ func WithRetryNonIdempotent(allow bool) Option {
 }
 
 // WithMaxReplayBodyBytes caps how many request body bytes may be buffered in
-// memory for retries when req.GetBody is nil. Defaults to 1 MiB.
+// memory for retries when req.GetBody is nil. Defaults to 1 MiB. Zero disables
+// buffering: such requests are streamed once and never retried. Negative
+// values are ignored.
 func WithMaxReplayBodyBytes(n int64) Option {
 	return func(c *config) {
-		if n > 0 {
+		if n >= 0 {
 			c.maxReplayBodyBytes = n
 		}
 	}
@@ -206,7 +209,7 @@ func closeBody(body io.ReadCloser) {
 
 func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	origBody := req.Body
-	if t.cfg.totalTimeout < 0 {
+	if t.cfg.totalTimeout < 0 || t.cfg.perAttemptTimeout < 0 {
 		closeBody(origBody)
 		return nil, core.ErrTimeout
 	}
@@ -264,45 +267,27 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	canRetry := t.cfg.retry != nil && t.isRetryableRequest(req)
 	getBody := req.GetBody
 	attemptBody := origBody
-	if canRetry && origBody != nil && origBody != http.NoBody && getBody == nil {
-		if t.cfg.breaker != nil && t.cfg.breaker.State() == breaker.StateOpen {
-			closeBody(origBody)
-			if t.cfg.throttle != nil {
-				throttleSettled = true
-				t.cfg.throttle.UnrecordToken(throttleTok)
-			}
-			cancelTotal()
-			return nil, core.ErrCircuitOpen
-		}
-		var buffered []byte
-		var err error
-		buffered, canRetry, err = bufferRequestBody(ctx, origBody, t.cfg.maxReplayBodyBytes)
-		if err != nil {
-			if t.cfg.throttle != nil {
-				throttleSettled = true
-				t.cfg.throttle.UnrecordToken(throttleTok)
-			}
-			cancelTotal()
-			if t.cfg.totalTimeout > 0 && errors.Is(context.Cause(ctx), core.ErrTimeout) && parentCtx.Err() == nil {
-				return nil, fmt.Errorf("%w: %w", core.ErrTimeout, err)
-			}
-			return nil, err
-		}
-		if canRetry {
-			attemptBody = nil
-			getBody = func() (io.ReadCloser, error) {
-				return io.NopCloser(bytes.NewReader(buffered)), nil
-			}
+	hasBody := origBody != nil && origBody != http.NoBody
+	var replay *replayState
+	if canRetry && hasBody && getBody == nil {
+		if t.cfg.maxReplayBodyBytes <= 0 || req.ContentLength > t.cfg.maxReplayBodyBytes {
+			// Replay disabled or declared size exceeds the cap: stream, no retry.
+			canRetry = false
 		} else {
-			attemptBody = multiReadCloser{
-				Reader: io.MultiReader(bytes.NewReader(buffered), origBody),
-				Closer: origBody,
-			}
+			// Buffer lazily on attempt 1, after bulkhead and breaker admit it.
+			replay = &replayState{origBody: origBody, limit: t.cfg.maxReplayBodyBytes}
+			getBody = replay.getBody
 		}
-	} else if canRetry && getBody != nil && origBody != nil && origBody != http.NoBody {
-		// origBody is superseded by getBody(); close it to avoid leaking resources.
-		closeBody(origBody)
-		attemptBody = nil
+	}
+
+	var classifiedResp *http.Response
+	var classifiedOutcome Outcome
+	classify := func(r *http.Response) Outcome {
+		if r != classifiedResp {
+			classifiedResp = r
+			classifiedOutcome = t.cfg.classifier(r.StatusCode)
+		}
+		return classifiedOutcome
 	}
 
 	var resp *http.Response
@@ -317,16 +302,20 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		attemptNum := 0
 		retryCtx := retry.WithBeforeSleep(ctx, func(int, time.Duration) {
 			if lastRetryableResp != nil {
-				drainAndClose(lastRetryableResp.Body)
+				drainAndClose(lastRetryableResp)
 				lastRetryableResp = nil
 			}
 		})
 
 		resp, err = retry.Do(retryCtx, t.cfg.retry, func(rCtx context.Context) (*http.Response, error) {
 			attemptNum++
+			if attemptNum > 1 && replay != nil && !replay.replayable {
+				// Body was streamed (over the cap) or never buffered: cannot replay.
+				return nil, core.Permanent(lastAttemptErr)
+			}
 			lastStatusOutcome = OutcomeAccept
 			if lastRetryableResp != nil {
-				drainAndClose(lastRetryableResp.Body)
+				drainAndClose(lastRetryableResp)
 				lastRetryableResp = nil
 			}
 			aReq, cloneErr := cloneAttemptRequest(rCtx, req, attemptBody, getBody, attemptNum)
@@ -337,12 +326,20 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 
 			reached := false
-			aResp, aErr := t.doAttempt(aReq, &reached)
+			var prep func(*http.Request) error
+			if attemptNum == 1 && replay != nil {
+				prep = replay.prepare
+			}
+			aResp, aErr := t.doAttempt(aReq, &reached, prep, classify)
 			if reached {
 				backendAttempted = true
 			}
 			if aErr != nil {
 				lastAttemptErr = aErr
+				if replay != nil && replay.bodyErr != nil {
+					lastErrWasLocal = true
+					return nil, core.Permanent(aErr)
+				}
 				if !reached || errors.Is(aErr, core.ErrCircuitOpen) || errors.Is(aErr, core.ErrBulkheadFull) {
 					lastErrWasLocal = true
 					if errors.Is(aErr, core.ErrCircuitOpen) || errors.Is(aErr, core.ErrBulkheadFull) {
@@ -356,7 +353,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 
 			lastErrWasLocal = false
-			outcome := t.cfg.classifier(aResp.StatusCode)
+			outcome := classify(aResp)
 			lastStatusOutcome = outcome
 			if outcome == OutcomeFailure {
 				backendFailed = true
@@ -399,7 +396,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 						cancelTotal()
 						closeBody(lastRetryableResp.Body)
 					} else {
-						drainAndClose(lastRetryableResp.Body)
+						drainAndClose(lastRetryableResp)
 					}
 				}
 				var perm *core.PermanentError
@@ -419,7 +416,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			cancelTotal()
 			return nil, cloneErr
 		}
-		resp, err = t.doAttempt(aReq, &backendAttempted)
+		resp, err = t.doAttempt(aReq, &backendAttempted, nil, classify)
 		lastAttemptErr = err
 		if err != nil && backendAttempted && !errors.Is(err, core.ErrCircuitOpen) && !errors.Is(err, core.ErrBulkheadFull) {
 			backendFailed = true
@@ -433,7 +430,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			err != nil && !backendFailed && (!backendAttempted || lastErrWasLocal || lastStatusOutcome == OutcomeRetryableAccept):
 			t.cfg.throttle.UnrecordToken(throttleTok)
 		case err == nil && resp != nil:
-			outcome := t.cfg.classifier(resp.StatusCode)
+			outcome := classify(resp)
 			t.cfg.throttle.Record(outcome == OutcomeAccept || outcome == OutcomeRetryableAccept)
 		default:
 			t.cfg.throttle.Record(false)
@@ -459,12 +456,17 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-func (t *transport) doAttempt(req *http.Request, backendAttempted *bool) (*http.Response, error) {
+func (t *transport) doAttempt(req *http.Request, backendAttempted *bool, prep func(*http.Request) error, classify func(*http.Response) Outcome) (*http.Response, error) {
 	entered := false
 	runBreaker := func(ctx context.Context) (*http.Response, error) {
 		entered = true
 		attemptReq := req.WithContext(ctx)
 		if t.cfg.breaker == nil {
+			if prep != nil {
+				if perr := prep(attemptReq); perr != nil {
+					return nil, perr
+				}
+			}
 			if backendAttempted != nil {
 				*backendAttempted = true
 			}
@@ -476,14 +478,23 @@ func (t *transport) doAttempt(req *http.Request, backendAttempted *bool) (*http.
 		var rtErr error
 		_, bErr := breaker.Do(ctx, t.cfg.breaker, func(bCtx context.Context) (struct{}, error) {
 			breakerEntered = true
+			bReq := attemptReq.WithContext(bCtx)
+			if prep != nil {
+				if perr := prep(bReq); perr != nil {
+					rtErr = perr
+					// Local body-read failure is not a backend failure; context.Canceled
+					// is neutral for the default breaker classification.
+					return struct{}{}, context.Canceled
+				}
+			}
 			if backendAttempted != nil {
 				*backendAttempted = true
 			}
-			resp, rtErr = t.roundTripWithTimeout(attemptReq.WithContext(bCtx))
+			resp, rtErr = t.roundTripWithTimeout(bReq)
 			if rtErr != nil {
 				return struct{}{}, rtErr
 			}
-			switch t.cfg.classifier(resp.StatusCode) {
+			switch classify(resp) {
 			case OutcomeAccept, OutcomeRetryableAccept:
 				return struct{}{}, nil
 			default:
@@ -559,7 +570,10 @@ func (t *transport) isRetryableRequest(req *http.Request) bool {
 	}
 }
 
-// When ctx can be canceled or expire, body.Close may be invoked concurrently to unblock stalled reads.
+// When ctx can be canceled or expire, body.Close is invoked concurrently with a
+// stalled Read to unblock it; per http.Request.Body's contract, Close must be
+// safe to call concurrently with Read. Reads proceed in bounded chunks and ctx
+// is checked between chunks, so the reader goroutine exits promptly.
 func bufferRequestBody(ctx context.Context, body io.ReadCloser, limit int64) ([]byte, bool, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -598,13 +612,40 @@ func bufferRequestBody(ctx context.Context, body io.ReadCloser, limit int64) ([]
 	}
 	ch := make(chan readResult, 1)
 	go func() {
+		finished := false
 		defer func() {
 			if p := recover(); p != nil {
 				ch <- readResult{panicked: true, panicVal: p}
+			} else if !finished {
+				// runtime.Goexit inside Read: unblock the waiting caller.
+				ch <- readResult{err: io.ErrUnexpectedEOF}
 			}
 		}()
-		buf, err := io.ReadAll(io.LimitReader(body, readLimit))
-		ch <- readResult{buf: buf, err: err}
+		var out []byte
+		chunk := make([]byte, 32*1024)
+		remaining := readLimit
+		var rerr error
+		for remaining > 0 {
+			if cerr := ctx.Err(); cerr != nil {
+				rerr = cerr
+				break
+			}
+			buf := chunk
+			if int64(len(buf)) > remaining {
+				buf = buf[:remaining]
+			}
+			n, err := body.Read(buf)
+			out = append(out, buf[:n]...)
+			remaining -= int64(n)
+			if err != nil {
+				if err != io.EOF {
+					rerr = err
+				}
+				break
+			}
+		}
+		finished = true
+		ch <- readResult{buf: out, err: rerr}
 	}()
 
 	select {
@@ -631,7 +672,7 @@ func bufferRequestBody(ctx context.Context, body io.ReadCloser, limit int64) ([]
 
 func cloneAttemptRequest(ctx context.Context, orig *http.Request, origBody io.ReadCloser, getBody func() (io.ReadCloser, error), attempt int) (*http.Request, error) {
 	cloned := orig.Clone(ctx)
-	if getBody != nil && (attempt > 1 || (orig.Body != nil && orig.Body != http.NoBody)) {
+	if getBody != nil && attempt > 1 {
 		body, err := getBody()
 		if err != nil {
 			return nil, err
@@ -643,11 +684,29 @@ func cloneAttemptRequest(ctx context.Context, orig *http.Request, origBody io.Re
 	return cloned, nil
 }
 
-func drainAndClose(body io.ReadCloser) {
-	if body == nil {
+func drainAndClose(resp *http.Response) {
+	if resp == nil || resp.Body == nil {
 		return
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxDrainResponseBytes))
+	body := resp.Body
+	// HTTP/2 streams are cheap to reset, and large bodies are not worth reading.
+	if resp.ProtoMajor >= 2 || resp.ContentLength > maxDrainResponseBytes {
+		_ = body.Close()
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = recover() }()
+		_, _ = io.Copy(io.Discard, io.LimitReader(body, maxDrainResponseBytes))
+	}()
+	timer := time.NewTimer(maxDrainDuration)
+	select {
+	case <-done:
+		timer.Stop()
+	case <-timer.C:
+	}
+	// Close also unblocks a stalled drain read.
 	_ = body.Close()
 }
 
@@ -673,4 +732,42 @@ func parseRetryAfter(raw string) time.Duration {
 		}
 	}
 	return 0
+}
+
+// replayState lazily buffers a request body that has no GetBody so that it can
+// be replayed on retries. Buffering happens on attempt 1 only, after the
+// bulkhead and circuit breaker have admitted the attempt, which bounds the
+// number of concurrently buffered bodies.
+type replayState struct {
+	origBody   io.ReadCloser
+	limit      int64
+	buffered   []byte
+	replayable bool
+	bodyErr    error
+}
+
+// prepare buffers r.Body (the original body) and swaps in a replayable or
+// streaming body. On error the original body is closed.
+func (s *replayState) prepare(r *http.Request) error {
+	buf, fits, err := bufferRequestBody(r.Context(), s.origBody, s.limit)
+	if err != nil {
+		s.bodyErr = err
+		return err
+	}
+	s.buffered = buf
+	s.replayable = fits
+	if fits {
+		r.Body = io.NopCloser(bytes.NewReader(buf))
+		r.GetBody = s.getBody
+		return nil
+	}
+	r.Body = multiReadCloser{
+		Reader: io.MultiReader(bytes.NewReader(buf), s.origBody),
+		Closer: s.origBody,
+	}
+	return nil
+}
+
+func (s *replayState) getBody() (io.ReadCloser, error) {
+	return io.NopCloser(bytes.NewReader(s.buffered)), nil
 }

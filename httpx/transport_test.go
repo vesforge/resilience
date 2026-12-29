@@ -689,8 +689,9 @@ func TestTransportPhase3Regressions(t *testing.T) {
 		th, _ := throttle.New(throttle.Config{Window: time.Minute, Buckets: 6, K: 1.1, MinRequests: 1})
 		rp, _ := retry.New(retry.Config{MaxAttempts: 2, BaseDelay: time.Millisecond})
 		tr := NewTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
-		}), WithThrottle(th), WithRetry(rp))
+			// Attempt 1 uses the original body; GetBody is only used for replays.
+			return &http.Response{StatusCode: http.StatusTooManyRequests, Body: http.NoBody}, nil
+		}), WithThrottle(th), WithRetry(rp), WithStatusClassifier(func(int) Outcome { return OutcomeRetryableAccept }))
 		req, _ := http.NewRequest(http.MethodGet, "https://example.com/clone-fail", bytes.NewBufferString("x"))
 		req.GetBody = func() (io.ReadCloser, error) { return nil, errors.New("clone failed") }
 		if _, err := tr.RoundTrip(req); err == nil {
