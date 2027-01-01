@@ -4,6 +4,8 @@ All notable changes to `vesforge/resilience` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0] - 2027-01-01
+
 ### Added
 - `breaker`: atomic read-only `Snapshot() (State, Counts)` and `Ignore(err)` for neutral breaker accounting independent of custom `IsFailure` predicates.
 - `bulkhead`: non-blocking `TryAcquire() (func(), bool)` and nil-receiver safety on `Execute`.
