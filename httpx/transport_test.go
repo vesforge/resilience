@@ -373,6 +373,14 @@ func TestParseRetryAfterOverflow(t *testing.T) {
 	if got := parseRetryAfter("3"); got != 3*time.Second {
 		t.Fatalf("got %v, want 3s", got)
 	}
+	futureDate := time.Now().UTC().Add(30 * time.Second).Format(http.TimeFormat)
+	if got := parseRetryAfter(futureDate); got <= 0 || got > 31*time.Second {
+		t.Fatalf("HTTP-date Retry-After got %v, want (0, 31s]", got)
+	}
+	pastDate := time.Now().UTC().Add(-30 * time.Second).Format(http.TimeFormat)
+	if got := parseRetryAfter(pastDate); got != 0 {
+		t.Fatalf("past HTTP-date Retry-After got %v, want 0", got)
+	}
 }
 
 type countCloseBody struct {

@@ -76,7 +76,7 @@ func (m Protect) Handle(r *web.Request, next web.Next) *web.Response {
 			return plainError(http.StatusGatewayTimeout, "gateway timeout"), breaker.ForceFailure(fmt.Errorf("%w: %w", core.ErrTimeout, context.DeadlineExceeded))
 		}
 		if errors.Is(parentCtx.Err(), context.Canceled) {
-			return resp, context.Canceled
+			return resp, breaker.Ignore(context.Canceled)
 		}
 		if resp != nil && resp.Status >= http.StatusInternalServerError {
 			return resp, breaker.ForceFailure(errors.New("resilience: server error response"))

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vesforge/resilience/breaker"
@@ -158,13 +159,13 @@ type transport struct {
 }
 
 type statusError struct {
-	resp       *http.Response
+	statusCode int
 	retryAfter time.Duration
 	outcome    Outcome
 }
 
 func (e *statusError) Error() string {
-	return fmt.Sprintf("resilience: unexpected HTTP status %d", e.resp.StatusCode)
+	return fmt.Sprintf("resilience: unexpected HTTP status %d", e.statusCode)
 }
 
 func (e *statusError) RetryAfter() time.Duration {
@@ -302,7 +303,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		attemptNum := 0
 		retryCtx := retry.WithBeforeSleep(ctx, func(int, time.Duration) {
 			if lastRetryableResp != nil {
-				drainAndClose(lastRetryableResp)
+				drainAndClose(ctx, lastRetryableResp)
 				lastRetryableResp = nil
 			}
 		})
@@ -315,7 +316,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			lastStatusOutcome = OutcomeAccept
 			if lastRetryableResp != nil {
-				drainAndClose(lastRetryableResp)
+				drainAndClose(rCtx, lastRetryableResp)
 				lastRetryableResp = nil
 			}
 			aReq, cloneErr := cloneAttemptRequest(rCtx, req, attemptBody, getBody, attemptNum)
@@ -342,23 +343,33 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 				}
 				if !reached || errors.Is(aErr, core.ErrCircuitOpen) || errors.Is(aErr, core.ErrBulkheadFull) {
 					lastErrWasLocal = true
-					if errors.Is(aErr, core.ErrCircuitOpen) || errors.Is(aErr, core.ErrBulkheadFull) {
+					if errors.Is(aErr, core.ErrCircuitOpen) || errors.Is(aErr, core.ErrBulkheadFull) || (replay != nil && !replay.replayable) {
 						return nil, core.Permanent(aErr)
 					}
 					return nil, aErr
 				}
 				lastErrWasLocal = false
 				backendFailed = true
+				if replay != nil && !replay.replayable {
+					return nil, core.Permanent(aErr)
+				}
 				return nil, aErr
 			}
 
 			lastErrWasLocal = false
+			classified := false
+			defer func() {
+				if !classified {
+					closeBody(aResp.Body)
+				}
+			}()
 			outcome := classify(aResp)
+			classified = true
 			lastStatusOutcome = outcome
 			if outcome == OutcomeFailure {
 				backendFailed = true
 				finalFailureResp = aResp
-				se := &statusError{resp: aResp, outcome: outcome}
+				se := &statusError{statusCode: aResp.StatusCode, outcome: outcome}
 				lastAttemptErr = se
 				return nil, core.Permanent(se)
 			}
@@ -368,11 +379,14 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 				}
 				lastRetryableResp = aResp
 				se := &statusError{
-					resp:       aResp,
+					statusCode: aResp.StatusCode,
 					retryAfter: parseRetryAfter(aResp.Header.Get("Retry-After")),
 					outcome:    outcome,
 				}
 				lastAttemptErr = se
+				if replay != nil && !replay.replayable {
+					return nil, core.Permanent(se)
+				}
 				return nil, se
 			}
 			lastAttemptErr = nil
@@ -380,6 +394,9 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		})
 
 		if err != nil {
+			if attemptNum == 0 {
+				closeBody(origBody)
+			}
 			var se *statusError
 			switch {
 			case finalFailureResp != nil:
@@ -396,7 +413,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 						cancelTotal()
 						closeBody(lastRetryableResp.Body)
 					} else {
-						drainAndClose(lastRetryableResp)
+						drainAndClose(ctx, lastRetryableResp)
 					}
 				}
 				var perm *core.PermanentError
@@ -462,36 +479,31 @@ func (t *transport) doAttempt(req *http.Request, backendAttempted *bool, prep fu
 		entered = true
 		attemptReq := req.WithContext(ctx)
 		if t.cfg.breaker == nil {
-			if prep != nil {
-				if perr := prep(attemptReq); perr != nil {
-					return nil, perr
-				}
-			}
-			if backendAttempted != nil {
-				*backendAttempted = true
-			}
-			return t.roundTripWithTimeout(attemptReq)
+			return t.roundTripWithTimeout(attemptReq, backendAttempted, prep)
 		}
 
 		breakerEntered := false
 		var resp *http.Response
 		var rtErr error
+		completed := false
+		defer func() {
+			if !completed && resp != nil {
+				closeBody(resp.Body)
+			}
+		}()
 		_, bErr := breaker.Do(ctx, t.cfg.breaker, func(bCtx context.Context) (struct{}, error) {
 			breakerEntered = true
 			bReq := attemptReq.WithContext(bCtx)
-			if prep != nil {
-				if perr := prep(bReq); perr != nil {
-					rtErr = perr
-					// Local body-read failure is not a backend failure; context.Canceled
-					// is neutral for the default breaker classification.
-					return struct{}{}, context.Canceled
-				}
-			}
-			if backendAttempted != nil {
+			localAttempted := false
+			resp, rtErr = t.roundTripWithTimeout(bReq, &localAttempted, prep)
+			if localAttempted && backendAttempted != nil {
 				*backendAttempted = true
 			}
-			resp, rtErr = t.roundTripWithTimeout(bReq)
 			if rtErr != nil {
+				if !localAttempted {
+					// Local body-read failure is neutral for breaker accounting.
+					return struct{}{}, breaker.Ignore(rtErr)
+				}
 				return struct{}{}, rtErr
 			}
 			switch classify(resp) {
@@ -501,6 +513,7 @@ func (t *transport) doAttempt(req *http.Request, backendAttempted *bool, prep fu
 				return struct{}{}, breaker.ForceFailure(fmt.Errorf("resilience: upstream status %d", resp.StatusCode))
 			}
 		})
+		completed = true
 		if !breakerEntered {
 			closeBody(attemptReq.Body)
 			return nil, bErr
@@ -521,7 +534,7 @@ func (t *transport) doAttempt(req *http.Request, backendAttempted *bool, prep fu
 	return runBreaker(req.Context())
 }
 
-func (t *transport) roundTripWithTimeout(req *http.Request) (*http.Response, error) {
+func (t *transport) roundTripWithTimeout(req *http.Request, backendAttempted *bool, prep func(*http.Request) error) (*http.Response, error) {
 	if t.cfg.perAttemptTimeout < 0 {
 		closeBody(req.Body)
 		return nil, core.ErrTimeout
@@ -539,6 +552,21 @@ func (t *transport) roundTripWithTimeout(req *http.Request) (*http.Response, err
 			attemptCancel()
 		}
 	}()
+
+	if prep != nil {
+		if perr := prep(req); perr != nil {
+			if t.cfg.perAttemptTimeout > 0 && errors.Is(context.Cause(attemptCtx), core.ErrTimeout) && parentCtx.Err() == nil {
+				if errors.Is(perr, core.ErrTimeout) {
+					return nil, perr
+				}
+				return nil, fmt.Errorf("%w: %w", core.ErrTimeout, perr)
+			}
+			return nil, perr
+		}
+	}
+	if backendAttempted != nil {
+		*backendAttempted = true
+	}
 
 	resp, err := t.base.RoundTrip(req)
 	if err != nil {
@@ -684,30 +712,72 @@ func cloneAttemptRequest(ctx context.Context, orig *http.Request, origBody io.Re
 	return cloned, nil
 }
 
-func drainAndClose(resp *http.Response) {
+// drainAndClose reads up to maxDrainResponseBytes within maxDrainDuration and
+// ctx so HTTP/1.1 keep-alive connections can be reused. When the drain bound
+// expires or ctx cancels, body.Close is called concurrently to unblock Read.
+func drainAndClose(ctx context.Context, resp *http.Response) {
 	if resp == nil || resp.Body == nil {
 		return
 	}
 	body := resp.Body
-	// HTTP/2 streams are cheap to reset, and large bodies are not worth reading.
-	if resp.ProtoMajor >= 2 || resp.ContentLength > maxDrainResponseBytes {
+	// Empty bodies, HTTP/2 streams, and large bodies do not need draining.
+	if body == http.NoBody || (resp.ProtoMajor >= 1 && resp.ContentLength == 0) || resp.ProtoMajor >= 2 || resp.ContentLength > maxDrainResponseBytes {
 		_ = body.Close()
 		return
 	}
+	if ctx != nil && ctx.Err() != nil {
+		_ = body.Close()
+		return
+	}
+	var closeOnce sync.Once
+	closeBodyOnce := func() {
+		closeOnce.Do(func() { _ = body.Close() })
+	}
+	var aborted atomic.Bool
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		defer func() { _ = recover() }()
-		_, _ = io.Copy(io.Discard, io.LimitReader(body, maxDrainResponseBytes))
+		var buf [4096]byte
+		remaining := int64(maxDrainResponseBytes)
+		for remaining > 0 && !aborted.Load() {
+			if ctx != nil && ctx.Err() != nil {
+				return
+			}
+			chunk := buf[:]
+			if int64(len(chunk)) > remaining {
+				chunk = chunk[:remaining]
+			}
+			n, err := body.Read(chunk)
+			remaining -= int64(n)
+			if err != nil {
+				return
+			}
+		}
 	}()
 	timer := time.NewTimer(maxDrainDuration)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
 	select {
 	case <-done:
-		timer.Stop()
+		closeBodyOnce()
 	case <-timer.C:
+		aborted.Store(true)
+		closeBodyOnce()
+	case <-ctxDone:
+		aborted.Store(true)
+		closeBodyOnce()
 	}
-	// Close also unblocks a stalled drain read.
-	_ = body.Close()
 }
 
 func parseRetryAfter(raw string) time.Duration {

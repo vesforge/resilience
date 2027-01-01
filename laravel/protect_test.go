@@ -15,7 +15,11 @@ import (
 )
 
 func TestProtectClientCancelDoesNotTripBreaker(t *testing.T) {
-	cb, _ := breaker.New(breaker.Config{FailureThreshold: 1})
+	// Include aggressive IsFailure treating all errors (including context.Canceled) as failures.
+	cb, _ := breaker.New(breaker.Config{
+		FailureThreshold: 1,
+		IsFailure:        func(err error) bool { return err != nil },
+	})
 	mw := Protect{Breaker: cb}
 	ctx, cancel := context.WithCancel(context.Background())
 	r := httptest.NewRequest(http.MethodGet, "/x", nil).WithContext(ctx)
@@ -23,8 +27,8 @@ func TestProtectClientCancelDoesNotTripBreaker(t *testing.T) {
 		cancel() // client disconnects, handler surfaces a 500
 		return &web.Response{Status: http.StatusInternalServerError}
 	})
-	if cb.State() != breaker.StateClosed {
-		t.Fatalf("client disconnect tripped breaker: %v", cb.State())
+	if cb.State() != breaker.StateClosed || cb.Counts().TotalFailures != 0 {
+		t.Fatalf("client disconnect tripped breaker: state=%v counts=%+v", cb.State(), cb.Counts())
 	}
 }
 

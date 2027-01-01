@@ -77,3 +77,52 @@ func TestExpiredWindowRollsOverBeforeLateResult(t *testing.T) {
 		t.Fatalf("stale-window failures must not trip: %v", b.State())
 	}
 }
+
+func TestGoexitInDoAndOnStateChangeReleasesProbe(t *testing.T) {
+	clk := newFakeClock()
+	b, err := New(Config{FailureThreshold: 1, OpenTimeout: time.Second, HalfOpenMaxProbes: 1, Clock: clk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = b.Execute(context.Background(), func(context.Context) error { return context.DeadlineExceeded })
+	clk.Advance(2 * time.Second)
+	goexitIn(func() {
+		_, _ = Do(context.Background(), b, func(context.Context) (int, error) {
+			runtime.Goexit()
+			return 0, nil
+		})
+	})
+	clk.Advance(2 * time.Second)
+	if v, err := Do(context.Background(), b, func(context.Context) (int, error) { return 42, nil }); err != nil || v != 42 {
+		t.Fatalf("breaker wedged after Goexit in Do: v=%d err=%v", v, err)
+	}
+
+	// Goexit inside OnStateChange on Open->HalfOpen must release halfOpenInFlight.
+	goexitOSC := true
+	b2, err := New(Config{
+		FailureThreshold:  1,
+		OpenTimeout:       time.Second,
+		HalfOpenMaxProbes: 1,
+		Clock:             clk,
+		OnStateChange: func(_ string, from, to State) {
+			if goexitOSC && from == StateOpen && to == StateHalfOpen {
+				runtime.Goexit()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = b2.Execute(context.Background(), func(context.Context) error { return context.DeadlineExceeded })
+	clk.Advance(2 * time.Second)
+	goexitIn(func() {
+		_ = b2.Execute(context.Background(), func(context.Context) error { return nil })
+	})
+	goexitOSC = false
+	if err := b2.Execute(context.Background(), func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("breaker wedged after Goexit in OnStateChange: %v", err)
+	}
+	if b2.State() != StateClosed {
+		t.Fatalf("want closed, got %v", b2.State())
+	}
+}

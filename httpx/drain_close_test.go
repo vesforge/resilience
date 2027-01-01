@@ -109,10 +109,14 @@ func TestLazyBufferingAfterAdmission(t *testing.T) {
 			attempts++
 			b, _ := io.ReadAll(r.Body)
 			got = string(b)
-			return &http.Response{StatusCode: 503, Body: http.NoBody}, nil
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
 		}), WithRetry(rp), WithMaxReplayBodyBytes(0))
 		req, _ := http.NewRequest(http.MethodPut, "http://x/", newCountingBody("stream"))
-		_, _ = tr.RoundTrip(req)
+		resp, err := tr.RoundTrip(req)
+		if err != nil || resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("resp=%v err=%v", resp, err)
+		}
+		_ = resp.Body.Close()
 		if attempts != 1 || got != "stream" {
 			t.Fatalf("attempts=%d got=%q", attempts, got)
 		}
@@ -166,19 +170,38 @@ func (b *stallBody) Close() error {
 func TestDrainSkipsHTTP2AndBoundsTime(t *testing.T) {
 	h2 := &stallBody{unlock: make(chan struct{})}
 	start := time.Now()
-	drainAndClose(&http.Response{ProtoMajor: 2, ContentLength: -1, Body: h2})
+	drainAndClose(context.Background(), &http.Response{ProtoMajor: 2, ContentLength: -1, Body: h2})
 	if h2.reads.Load() != 0 || !h2.closed.Load() {
 		t.Fatalf("h2 drain read=%d closed=%v", h2.reads.Load(), h2.closed.Load())
 	}
 
 	big := &stallBody{unlock: make(chan struct{})}
-	drainAndClose(&http.Response{ProtoMajor: 1, ContentLength: 1 << 20, Body: big})
+	drainAndClose(context.Background(), &http.Response{ProtoMajor: 1, ContentLength: 1 << 20, Body: big})
 	if big.reads.Load() != 0 || !big.closed.Load() {
 		t.Fatalf("large drain read=%d closed=%v", big.reads.Load(), big.closed.Load())
 	}
 
+	empty := &stallBody{unlock: make(chan struct{})}
+	drainAndClose(context.Background(), &http.Response{ProtoMajor: 1, ContentLength: 0, Body: empty})
+	if empty.reads.Load() != 0 || !empty.closed.Load() {
+		t.Fatalf("empty drain read=%d closed=%v", empty.reads.Load(), empty.closed.Load())
+	}
+
+	// Context cancellation aborts drain promptly without waiting for maxDrainDuration.
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		cancel()
+	}()
+	cancelStart := time.Now()
+	canceledBody := &stallBody{unlock: make(chan struct{})}
+	drainAndClose(ctx, &http.Response{ProtoMajor: 1, ContentLength: -1, Body: canceledBody})
+	if !canceledBody.closed.Load() || time.Since(cancelStart) >= maxDrainDuration {
+		t.Fatalf("expected ctx cancel to abort drain early: closed=%v elapsed=%v", canceledBody.closed.Load(), time.Since(cancelStart))
+	}
+
 	slow := &stallBody{unlock: make(chan struct{})}
-	drainAndClose(&http.Response{ProtoMajor: 1, ContentLength: -1, Body: slow})
+	drainAndClose(context.Background(), &http.Response{ProtoMajor: 1, ContentLength: -1, Body: slow})
 	if !slow.closed.Load() || time.Since(start) > 3*time.Second {
 		t.Fatalf("slow drain unbounded: closed=%v elapsed=%v", slow.closed.Load(), time.Since(start))
 	}

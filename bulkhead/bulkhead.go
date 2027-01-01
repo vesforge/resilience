@@ -49,22 +49,34 @@ func New(cfg Config) (*Bulkhead, error) {
 
 // Name returns the bulkhead name.
 func (b *Bulkhead) Name() string {
+	if b == nil {
+		return ""
+	}
 	return b.cfg.Name
 }
 
 // Capacity returns the maximum allowed concurrency.
 func (b *Bulkhead) Capacity() int {
+	if b == nil {
+		return 0
+	}
 	return cap(b.sem)
 }
 
 // InFlight returns the number of currently acquired slots.
 func (b *Bulkhead) InFlight() int {
+	if b == nil {
+		return 0
+	}
 	return len(b.sem)
 }
 
 // TryAcquire attempts to claim a concurrency slot without waiting.
 // When ok is true, the returned release function is idempotent.
 func (b *Bulkhead) TryAcquire() (release func(), ok bool) {
+	if b == nil {
+		return func() {}, true
+	}
 	select {
 	case b.sem <- struct{}{}:
 		return b.makeRelease(), true
@@ -80,6 +92,9 @@ func (b *Bulkhead) Acquire(ctx context.Context) (release func(), err error) {
 	// Fast path: check cancellation first, then try non-blocking acquire.
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if b == nil {
+		return func() {}, nil
 	}
 	select {
 	case b.sem <- struct{}{}:

@@ -110,6 +110,9 @@ func New(cfg Config) (*Adaptive, error) {
 
 // Name returns the throttler name.
 func (a *Adaptive) Name() string {
+	if a == nil {
+		return ""
+	}
 	return a.cfg.Name
 }
 
@@ -123,6 +126,9 @@ func (a *Adaptive) Allow() bool {
 // AllowToken evaluates whether a request should proceed and returns a bucket token
 // so UnrecordToken can roll back the exact bucket that recorded the request.
 func (a *Adaptive) AllowToken() (uint64, bool) {
+	if a == nil {
+		return 0, true
+	}
 	now := a.cfg.Clock.Now()
 	a.mu.Lock()
 	a.advanceLocked(now)
@@ -158,7 +164,7 @@ func (a *Adaptive) AllowToken() (uint64, bool) {
 
 // Record records whether an allowed request was accepted by the backend.
 func (a *Adaptive) Record(accepted bool) {
-	if !accepted {
+	if a == nil || !accepted {
 		return
 	}
 	now := a.cfg.Clock.Now()
@@ -190,6 +196,9 @@ func (a *Adaptive) Unrecord() {
 
 // DropProbability returns the current local rejection probability in [0, 1].
 func (a *Adaptive) DropProbability() float64 {
+	if a == nil {
+		return 0
+	}
 	now := a.cfg.Clock.Now()
 	a.mu.Lock()
 	a.advanceLocked(now)

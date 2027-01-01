@@ -305,15 +305,34 @@ func TestRetryAndBudgetHardeningRegressions(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err = pClk.Execute(ctx, func(context.Context) error { return errors.New("transient") })
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	transientErr := errors.New("transient")
+	err = pClk.Execute(ctx, func(context.Context) error { return transientErr })
+	if !errors.Is(err, ErrDelayExceedsDeadline) || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, transientErr) {
+		t.Fatalf("expected ErrDelayExceedsDeadline wrapping DeadlineExceeded and lastErr, got %v", err)
 	}
 	if onRetryCalled {
 		t.Fatal("OnRetry must not be called when delay >= remaining deadline")
 	}
 	if got := budget.Tokens(); got != 1 {
 		t.Fatalf("budget token must not be consumed when delay >= remaining deadline, got %v", got)
+	}
+
+	// Small MaxDelay with omitted BaseDelay preserves MaxDelay instead of raising it to 100ms.
+	pSmallMax, err := New(Config{MaxDelay: 50 * time.Millisecond, Jitter: JitterNone})
+	if err != nil {
+		t.Fatalf("New small MaxDelay: %v", err)
+	}
+	if d := pSmallMax.computeDelay(1, errors.New("e")); d != 50*time.Millisecond {
+		t.Fatalf("expected BaseDelay capped to explicit MaxDelay 50ms, got %v", d)
+	}
+	if d := pSmallMax.computeDelay(3, errors.New("e")); d != 50*time.Millisecond {
+		t.Fatalf("expected MaxDelay preserved at 50ms, got %v", d)
+	}
+
+	// Nil Policy safety.
+	var nilPolicy *Policy
+	if nilPolicy.MaxAttempts() != 1 {
+		t.Fatalf("expected nil Policy MaxAttempts=1, got %d", nilPolicy.MaxAttempts())
 	}
 
 	// Mid-flight context cancellation does not burn budget or call OnRetry.

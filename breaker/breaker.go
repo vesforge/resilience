@@ -159,12 +159,18 @@ func defaultIsFailure(err error) bool {
 
 // Name returns the breaker name.
 func (b *Breaker) Name() string {
+	if b == nil {
+		return ""
+	}
 	return b.cfg.Name
 }
 
 // Snapshot returns a read-only point-in-time view of the effective breaker state
 // and counters without mutating internal state or firing callbacks.
 func (b *Breaker) Snapshot() (State, Counts) {
+	if b == nil {
+		return StateClosed, Counts{}
+	}
 	now := b.cfg.Clock.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -188,6 +194,9 @@ func (b *Breaker) Counts() Counts {
 // On success it returns a done callback that must be called exactly once with
 // the operation's error result. If rejected, it returns core.ErrCircuitOpen.
 func (b *Breaker) Allow() (done func(err error), err error) {
+	if b == nil {
+		return func(error) {}, nil
+	}
 	done, _, err = b.allow()
 	return done, err
 }
@@ -206,6 +215,23 @@ func ForceFailure(err error) error {
 		return nil
 	}
 	return &forcedFailureError{err: err}
+}
+
+type ignoredError struct {
+	err error
+}
+
+func (e *ignoredError) Error() string { return e.err.Error() }
+func (e *ignoredError) Unwrap() error { return e.err }
+
+// Ignore marks err as neutral for breaker accounting even when a custom
+// Config.IsFailure is configured: half-open probe slots are released without
+// recording a success or failure.
+func Ignore(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &ignoredError{err: err}
 }
 
 func (b *Breaker) allow() (done func(err error), fail func(), err error) {
@@ -328,12 +354,14 @@ func (b *Breaker) afterRequest(gen uint64, wasHalfOpen bool, opErr error, forceF
 	now := b.cfg.Clock.Now()
 	var ff *forcedFailureError
 	isFailure := forceFailure || errors.As(opErr, &ff)
+	var ign *ignoredError
+	ignored := !isFailure && errors.As(opErr, &ign)
 
 	var (
 		hasPanic bool
 		panicVal any
 	)
-	if !isFailure {
+	if !isFailure && !ignored {
 		func() {
 			classified := false
 			defer func() {
@@ -345,7 +373,7 @@ func (b *Breaker) afterRequest(gen uint64, wasHalfOpen bool, opErr error, forceF
 				} else if !classified {
 					// runtime.Goexit inside IsFailure: record a failure now,
 					// since execution will not return to this function.
-					b.recordOutcome(gen, wasHalfOpen, opErr, true, now)
+					b.recordOutcome(gen, wasHalfOpen, opErr, true, false, now)
 				}
 			}()
 			isFailure = b.cfg.IsFailure(opErr)
@@ -353,13 +381,13 @@ func (b *Breaker) afterRequest(gen uint64, wasHalfOpen bool, opErr error, forceF
 		}()
 	}
 
-	b.recordOutcome(gen, wasHalfOpen, opErr, isFailure, now)
+	b.recordOutcome(gen, wasHalfOpen, opErr, isFailure, ignored, now)
 	if hasPanic {
 		panic(panicVal)
 	}
 }
 
-func (b *Breaker) recordOutcome(gen uint64, wasHalfOpen bool, opErr error, isFailure bool, now time.Time) {
+func (b *Breaker) recordOutcome(gen uint64, wasHalfOpen bool, opErr error, isFailure, ignored bool, now time.Time) {
 	b.mu.Lock()
 	// Roll over an expired closed-state window before the generation check.
 	if b.state == StateClosed && !b.expiry.IsZero() && !now.Before(b.expiry) {
@@ -388,7 +416,7 @@ func (b *Breaker) recordOutcome(gen uint64, wasHalfOpen bool, opErr error, isFai
 		case StateHalfOpen:
 			cb = b.setStateLocked(StateOpen, now)
 		}
-	} else if opErr == nil || (b.customIsFailure && !errors.Is(opErr, context.Canceled)) {
+	} else if !ignored && (opErr == nil || (b.customIsFailure && !errors.Is(opErr, context.Canceled))) {
 		b.counts.TotalSuccesses++
 		b.counts.ConsecutiveSuccesses++
 		b.counts.ConsecutiveFailures = 0

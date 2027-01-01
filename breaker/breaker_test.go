@@ -415,3 +415,61 @@ func TestBreakerForceFailureAndCallbackPanics(t *testing.T) {
 		t.Fatalf("expected HalfOpen probe slot released after OnStateChange panic, got %v", err)
 	}
 }
+
+func TestBreakerIgnoreAndNilSafety(t *testing.T) {
+	if Ignore(nil) != nil {
+		t.Fatal("Ignore(nil) must return nil")
+	}
+
+	clk := newFakeClock()
+	cb, err := New(Config{
+		FailureThreshold:  1,
+		OpenTimeout:       time.Second,
+		HalfOpenMaxProbes: 1,
+		Clock:             clk,
+		IsFailure:         func(err error) bool { return err != nil },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	sentinel := errors.New("local abort")
+	got := cb.Execute(context.Background(), func(context.Context) error {
+		return Ignore(sentinel)
+	})
+	if !errors.Is(got, sentinel) {
+		t.Fatalf("expected sentinel error unwrapped, got %v", got)
+	}
+	if cb.State() != StateClosed || cb.Counts().TotalFailures != 0 || cb.Counts().TotalSuccesses != 0 {
+		t.Fatalf("Ignore must be neutral in Closed state, got state=%v counts=%+v", cb.State(), cb.Counts())
+	}
+
+	// Open breaker, advance to HalfOpen, Ignore must release probe without closing or reopening.
+	_ = cb.Execute(context.Background(), func(context.Context) error { return errors.New("boom") })
+	clk.Advance(time.Second)
+	_ = cb.Execute(context.Background(), func(context.Context) error { return Ignore(context.Canceled) })
+	if cb.State() != StateHalfOpen {
+		t.Fatalf("Ignore in HalfOpen must keep HalfOpen, got %v", cb.State())
+	}
+	if err := cb.Execute(context.Background(), func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("expected HalfOpen probe slot released after Ignore, got %v", err)
+	}
+	if cb.State() != StateClosed {
+		t.Fatalf("expected closed after successful probe, got %v", cb.State())
+	}
+
+	// Nil receiver safety across all methods.
+	var nilCB *Breaker
+	if nilCB.Name() != "" || nilCB.State() != StateClosed || nilCB.Counts().Requests != 0 {
+		t.Fatalf("unexpected nil Breaker state: name=%q state=%v counts=%+v", nilCB.Name(), nilCB.State(), nilCB.Counts())
+	}
+	st, cnt := nilCB.Snapshot()
+	if st != StateClosed || cnt.Requests != 0 {
+		t.Fatalf("unexpected nil Snapshot: (%v, %+v)", st, cnt)
+	}
+	done, err := nilCB.Allow()
+	if err != nil || done == nil {
+		t.Fatalf("nil Allow got done==nil:%v err:%v", done == nil, err)
+	}
+	done(errors.New("ignored"))
+}

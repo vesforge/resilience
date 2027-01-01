@@ -87,11 +87,11 @@ func New(cfg Config) (*Policy, error) {
 	if cfg.MaxAttempts == 0 {
 		cfg.MaxAttempts = 3
 	}
-	if cfg.BaseDelay == 0 {
-		cfg.BaseDelay = 100 * time.Millisecond
-	}
 	if cfg.MaxDelay == 0 {
 		cfg.MaxDelay = 5 * time.Second
+	}
+	if cfg.BaseDelay == 0 {
+		cfg.BaseDelay = min(100*time.Millisecond, cfg.MaxDelay)
 	}
 	if cfg.MaxDelay < cfg.BaseDelay {
 		cfg.MaxDelay = cfg.BaseDelay
@@ -126,6 +126,9 @@ func defaultRetryIf(err error) bool {
 
 // MaxAttempts returns the configured total attempt count.
 func (p *Policy) MaxAttempts() int {
+	if p == nil {
+		return 1
+	}
 	return p.cfg.MaxAttempts
 }
 

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,9 +19,31 @@ import (
 
 	"github.com/vesforge/resilience/breaker"
 	"github.com/vesforge/resilience/bulkhead"
+	"github.com/vesforge/resilience/httpx"
 	"github.com/vesforge/resilience/retry"
 	"github.com/vesforge/resilience/throttle"
 )
+
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{now: time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
 
 func TestInterfaceCompliance(t *testing.T) {
 	var _ laravel.Package = New(Config{})
@@ -187,17 +210,19 @@ func TestProtectMiddleware(t *testing.T) {
 	})
 
 	t.Run("panic in HalfOpen does not wedge breaker", func(t *testing.T) {
+		clk := newFakeClock()
 		cb, _ := breaker.New(breaker.Config{
 			FailureThreshold:  1,
 			OpenTimeout:       10 * time.Millisecond,
 			HalfOpenMaxProbes: 1,
+			Clock:             clk,
 		})
 		mw := Protect{Breaker: cb}
 		// Trip breaker open.
 		_ = mw.Handle(newReq(), func(_ *web.Request) *web.Response {
 			return &web.Response{Status: http.StatusInternalServerError}
 		})
-		time.Sleep(15 * time.Millisecond)
+		clk.Advance(15 * time.Millisecond)
 
 		var recovered bool
 		func() {
@@ -247,18 +272,20 @@ func TestProtectMiddleware(t *testing.T) {
 	})
 
 	t.Run("custom allowlist IsFailure panic reopens HalfOpen breaker", func(t *testing.T) {
+		clk := newFakeClock()
 		errUpstream := errors.New("upstream")
 		cb, err := breaker.New(breaker.Config{
 			FailureThreshold:  1,
 			OpenTimeout:       10 * time.Millisecond,
 			HalfOpenMaxProbes: 1,
+			Clock:             clk,
 			IsFailure:         func(err error) bool { return errors.Is(err, errUpstream) },
 		})
 		if err != nil {
 			t.Fatalf("breaker.New: %v", err)
 		}
 		_ = cb.Execute(context.Background(), func(context.Context) error { return errUpstream })
-		time.Sleep(15 * time.Millisecond)
+		clk.Advance(15 * time.Millisecond)
 
 		mw := Protect{Breaker: cb}
 		var recovered bool
@@ -281,16 +308,18 @@ func TestProtectMiddleware(t *testing.T) {
 	})
 
 	t.Run("client-canceled request does not close HalfOpen breaker and negative timeout fails closed", func(t *testing.T) {
+		clk := newFakeClock()
 		cb, err := breaker.New(breaker.Config{
 			FailureThreshold:  1,
 			OpenTimeout:       10 * time.Millisecond,
 			HalfOpenMaxProbes: 1,
+			Clock:             clk,
 		})
 		if err != nil {
 			t.Fatalf("breaker.New: %v", err)
 		}
 		_ = cb.Execute(context.Background(), func(context.Context) error { return errors.New("boom") })
-		time.Sleep(15 * time.Millisecond)
+		clk.Advance(15 * time.Millisecond)
 
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -317,11 +346,13 @@ func TestProtectMiddleware(t *testing.T) {
 	})
 
 	t.Run("bulkhead rejection does not trip or close custom IsFailure breaker", func(t *testing.T) {
+		clk := newFakeClock()
 		errUpstream := errors.New("upstream")
 		cb, err := breaker.New(breaker.Config{
 			FailureThreshold:  2,
 			OpenTimeout:       10 * time.Millisecond,
 			HalfOpenMaxProbes: 1,
+			Clock:             clk,
 			IsFailure:         func(err error) bool { return errors.Is(err, errUpstream) },
 		})
 		if err != nil {
@@ -345,7 +376,7 @@ func TestProtectMiddleware(t *testing.T) {
 
 		// Also verify bulkhead rejection in HalfOpen does not close the breaker.
 		_ = cb.Execute(context.Background(), func(context.Context) error { return errUpstream })
-		time.Sleep(15 * time.Millisecond)
+		clk.Advance(15 * time.Millisecond)
 		respHO := mw.Handle(newReq(), func(_ *web.Request) *web.Response {
 			return &web.Response{Status: http.StatusOK}
 		})
@@ -433,5 +464,79 @@ func TestPackageCopyCollisionAndNilSafety(t *testing.T) {
 	}
 	if _, ok := nilPkg.Throttle("x"); ok {
 		t.Fatal("expected false from nil Package.Throttle")
+	}
+
+	// Protect.Handle guards nil request.
+	if resp := (Protect{}).Handle(nil, func(*web.Request) *web.Response { return nil }); resp.Status != http.StatusBadRequest {
+		t.Fatalf("expected 400 on nil request, got %d", resp.Status)
+	}
+}
+
+func TestClientProfileOptionsAndDisableReplayBuffering(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if r.URL.Path == "/retry-post" && n == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		if r.URL.Path == "/stream-once" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	rp, _ := retry.New(retry.Config{MaxAttempts: 2, BaseDelay: time.Millisecond, Jitter: retry.JitterNone})
+	pkg := New(Config{
+		Clients: map[string]ClientProfile{
+			"custom": {
+				TotalTimeout:       2 * time.Second,
+				PerAttemptTimeout:  time.Second,
+				RetryNonIdempotent: true,
+				MaxReplayBodyBytes: 1024,
+				Retry:              rp,
+				StatusClassifier: func(code int) httpx.Outcome {
+					if code == http.StatusTooManyRequests {
+						return httpx.OutcomeRetryableAccept
+					}
+					return httpx.DefaultStatusClassifier(code)
+				},
+			},
+			"stream-once": {
+				DisableReplayBuffering: true,
+				Retry:                  rp,
+			},
+		},
+	})
+
+	customClient, err := pkg.Client("custom")
+	if err != nil {
+		t.Fatalf("pkg.Client(custom): %v", err)
+	}
+	resp, err := customClient.Post(srv.URL+"/retry-post", "text/plain", strings.NewReader("payload"))
+	if err != nil {
+		t.Fatalf("custom POST: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || attempts.Load() != 2 {
+		t.Fatalf("expected retried POST 200 after 2 attempts, got status=%d attempts=%d", resp.StatusCode, attempts.Load())
+	}
+
+	attempts.Store(0)
+	streamClient, err := pkg.Client("stream-once")
+	if err != nil {
+		t.Fatalf("pkg.Client(stream-once): %v", err)
+	}
+	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/stream-once", strings.NewReader("stream"))
+	req.GetBody = nil
+	resp2, err := streamClient.Do(req)
+	if err != nil {
+		t.Fatalf("stream-once PUT: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusServiceUnavailable || attempts.Load() != 1 {
+		t.Fatalf("DisableReplayBuffering must stream once without retry: status=%d attempts=%d", resp2.StatusCode, attempts.Load())
 	}
 }

@@ -57,6 +57,19 @@ func TestExecuteAndDoTimeout(t *testing.T) {
 		t.Fatalf("expected context.Cause ErrTimeout, got %v", context.Cause(causeCtx))
 	}
 
+	// WithBudget(ctx, 0) adds no deadline; WithBudget(ctx, -1) expires immediately with ErrTimeout cause.
+	zeroCtx, zeroCancel := WithBudget(context.Background(), 0)
+	defer zeroCancel()
+	if _, hasDeadline := zeroCtx.Deadline(); hasDeadline {
+		t.Fatal("WithBudget(0) must not add a deadline")
+	}
+	negCtx, negCancel := WithBudget(context.Background(), -time.Millisecond)
+	defer negCancel()
+	<-negCtx.Done()
+	if !errors.Is(context.Cause(negCtx), core.ErrTimeout) {
+		t.Fatalf("WithBudget(-1) cause=%v, want core.ErrTimeout", context.Cause(negCtx))
+	}
+
 	// Local timeout wraps core.ErrTimeout.
 	err = Execute(context.Background(), 20*time.Millisecond, func(ctx context.Context) error {
 		<-ctx.Done()

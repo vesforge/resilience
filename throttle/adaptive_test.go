@@ -181,7 +181,7 @@ func TestAdaptiveHardeningRegressions(t *testing.T) {
 		t.Fatalf("expected canceled requests not to raise drop probability, got %v", p)
 	}
 
-	// Nil receiver Execute executes fn directly.
+	// Nil receiver safety across all methods.
 	var nilThrottle *Adaptive
 	called := false
 	if err := nilThrottle.Execute(context.Background(), func(context.Context) error {
@@ -189,6 +189,39 @@ func TestAdaptiveHardeningRegressions(t *testing.T) {
 		return nil
 	}); err != nil || !called {
 		t.Fatalf("nilThrottle.Execute got err=%v called=%v", err, called)
+	}
+	if nilThrottle.Name() != "" || !nilThrottle.Allow() || nilThrottle.DropProbability() != 0 {
+		t.Fatal("unexpected nil Adaptive method results")
+	}
+	if tok, ok := nilThrottle.AllowToken(); tok != 0 || !ok {
+		t.Fatalf("nil AllowToken got (%d, %v)", tok, ok)
+	}
+	nilThrottle.Record(true)
+	nilThrottle.Unrecord()
+	nilThrottle.UnrecordToken(1)
+	if v, err := Do(context.Background(), nilThrottle, func(context.Context) (int, error) { return 3, nil }); err != nil || v != 3 {
+		t.Fatalf("nil Do got (%d, %v)", v, err)
+	}
+
+	// Unrecord decrements the most recent non-empty bucket across window steps.
+	thUnrec, err := New(Config{
+		K:           2,
+		Window:      10 * time.Second,
+		Buckets:     10,
+		MinRequests: 1,
+		Clock:       clk,
+		RandFloat64: func() float64 { return 0.99 },
+	})
+	if err != nil {
+		t.Fatalf("New unrec: %v", err)
+	}
+	if !thUnrec.Allow() {
+		t.Fatal("expected Allow true")
+	}
+	clk.Advance(time.Second)
+	thUnrec.Unrecord()
+	if p := thUnrec.DropProbability(); p != 0 {
+		t.Fatalf("expected DropProbability 0 after Unrecord, got %v", p)
 	}
 }
 

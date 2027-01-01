@@ -5,13 +5,13 @@ All notable changes to `vesforge/resilience` are documented in this file.
 ## [Unreleased]
 
 ### Added
-- `breaker`: atomic read-only `Snapshot() (State, Counts)`.
+- `breaker`: atomic read-only `Snapshot() (State, Counts)` and `Ignore(err)` for neutral breaker accounting independent of custom `IsFailure` predicates.
 - `bulkhead`: non-blocking `TryAcquire() (func(), bool)` and nil-receiver safety on `Execute`.
 - `hedge`: `DoWithDiscard` for releasing winning-race losing values and `(*Hedger).Execute`.
 - `httpx`: `OutcomeRetryableAccept` for retrying responses (such as per-tenant HTTP 429) without recording circuit breaker or throttle failures.
 - `retry`: `BudgetConfig.DisableFloorRefill` and `BudgetConfig.DisableSuccessRefill`.
 - `throttle`: `(*Adaptive).Unrecord` to avoid counting locally aborted requests as backend rejections.
-- `laravel`: `MaxReplayBodyBytes` and `StatusClassifier` fields on `ClientProfile`.
+- `laravel`: `MaxReplayBodyBytes`, `DisableReplayBuffering`, and `StatusClassifier` fields on `ClientProfile`.
 
 ### Changed
 - `httpx`: Deferred request-body buffering into attempt 1 after bulkhead and circuit-breaker admission; read bodies in 32 KiB chunks and skipped buffering when `ContentLength > MaxReplayBodyBytes`; defined `WithMaxReplayBodyBytes(0)` as stream-once without retries; used `GetBody` only for retry attempts (`> 1`); memoized status classification to once per response; skipped `drainAndClose` drain for HTTP/2 and responses over 64 KiB with a 100 ms drain bound.
@@ -22,6 +22,8 @@ All notable changes to `vesforge/resilience` are documented in this file.
 - `laravel`: checked `Breaker` before `Bulkhead` in `Protect`; returned shallow `*http.Client` copies from `Client(name)`; mapped bulkhead wait `context.DeadlineExceeded` to HTTP `504`; used `breaker.Snapshot()` in `resilience:status`; preserved explicit registry entries on key collisions.
 
 ### Fixed
+- `httpx`: Stopped retrying oversized unknown-length streamed bodies immediately after attempt 1 (returning the upstream response without burning retry budget, invoking `OnRetry`, or sleeping); derived `PerAttemptTimeout` before lazy body buffering; made `drainAndClose` context-aware with fast-paths for empty bodies and bounded chunked reads; closed caller `req.Body` if `ctx` cancels before attempt 1; closed `resp.Body` on classifier/callback panics and dropped `*http.Response` retention from `statusError`.
+- `breaker`, `bulkhead`, `retry`, `throttle`, `laravel`: Used `breaker.Ignore` for pre-backend body errors (`httpx`) and client disconnects (`laravel.Protect`); aligned nil-receiver safety across `breaker`, `bulkhead`, `retry`, and `throttle`; capped default `retry.BaseDelay` to explicit smaller `MaxDelay`.
 - `breaker`: Fixed `halfOpenInFlight` leak on `runtime.Goexit` and added tumbling window rollover in `afterRequest`.
 - `hedge`: Capped results channel allocation to avoid `makechan` panics on huge `MaxHedges`.
 - `retry`, `httpx`, `laravel`: Wrapped `lastErr` in `ErrDelayExceedsDeadline`, failed fast on negative `PerAttemptTimeout`, checked `context.Canceled` before HTTP 5xx in `Protect`, and derived timeout contexts before `Bulkhead.Acquire`.
@@ -29,7 +31,7 @@ All notable changes to `vesforge/resilience` are documented in this file.
 - `retry`: Enforced `core.IsPermanent` unconditionally before custom `RetryIf`, added `WithBeforeSleep` (cleared in nested `retry.Do` contexts), returned a distinct wrapped `context.DeadlineExceeded` when retry delay exceeds remaining deadline, and read `Clock.Now()` before locking with `defer b.mu.Unlock()` in `Budget`.
 - `httpx`: Checked `StateOpen` before buffering bodies, drained/closed retryable response bodies before backoff sleep, reset `lastStatusOutcome` per attempt, unrecorded local pre-backend errors (`!backendAttempted`) and `OutcomeRetryableAccept` timeouts from adaptive throttling, stopped crediting `Budget` on `OutcomeFailure`, preserved `core.ErrTimeout` when retry backoff exceeds `TotalTimeout`, and handled `bufferRequestBody` panics safely across goroutines.
 - `throttle`, `hedge`: Added `bucketSeq`, `AllowToken`, and `UnrecordToken` for accurate window-rotation unrecording; recovered `discard` panics, ordered `OnHedge` before counter bump, and reset timer ticks after transient budget exhaustion in `hedge`.
-- CI: Migrated `.golangci.yml` to v2 schema, upgraded CI to `golangci-lint-action@v7` (`v2.13.2`), and added `-count=1` to `-race` test steps.
+- CI: Migrated `.golangci.yml` to v2 schema, upgraded CI to `golangci-lint-action@v9` (`v2.13.2`), pinned GitHub Actions to commit SHAs and `govulncheck@v1.11.0`, and added `-count=1` to `-race` test steps.
 - `httpx`: stopped mutating caller `req.Body`; preserved `http.NoBody`; closed `req.Body` on early rejections and when superseded by `GetBody`; guarded `math.MaxInt64` overflow in body buffering; treated empty `req.Method` as `GET`; prevented integer overflow in `parseRetryAfter`; wrapped breaker `done` in a panic-safe `defer`; skipped throttle rejection recording on `context.Canceled` and `ErrBulkheadFull`.
 - `retry`: retried `core.ErrTimeout` before rejecting `context.DeadlineExceeded`; checked remaining `ctx.Deadline()` before consuming budget, calling `OnRetry`, or sleeping; validated `JitterStrategy`; guarded `NaN`/`Inf` RNG and config floats; rejected `0 < MaxTokens < 1.0` in `NewBudget`; avoided wrapping `ErrRetriesExhausted` when `MaxAttempts == 1`.
 - `breaker`: recorded recovered panics unconditionally as failures regardless of custom `IsFailure`; rejected `NaN`/`Inf` `FailureRatio`.

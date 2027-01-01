@@ -170,4 +170,29 @@ func TestBulkheadTryAcquireAndNilExecute(t *testing.T) {
 	}); err != nil || !called {
 		t.Fatalf("nil Execute failed: called=%v err=%v", called, err)
 	}
+	if nilBH.Name() != "" || nilBH.Capacity() != 0 || nilBH.InFlight() != 0 {
+		t.Fatalf("unexpected nil Bulkhead getters: name=%q cap=%d inflight=%d", nilBH.Name(), nilBH.Capacity(), nilBH.InFlight())
+	}
+	if rel, ok := nilBH.TryAcquire(); !ok || rel == nil {
+		t.Fatal("expected nil TryAcquire to succeed")
+	} else {
+		rel()
+	}
+	if rel, err := nilBH.Acquire(context.Background()); err != nil || rel == nil {
+		t.Fatalf("expected nil Acquire to succeed, got err=%v", err)
+	} else {
+		rel()
+	}
+	if v, err := Do(context.Background(), nilBH, func(context.Context) (int, error) { return 9, nil }); err != nil || v != 9 {
+		t.Fatalf("nil Do got (%d, %v)", v, err)
+	}
+
+	// Panic inside Execute releases slot.
+	func() {
+		defer func() { _ = recover() }()
+		_ = b.Execute(context.Background(), func(context.Context) error { panic("bh boom") })
+	}()
+	if b.InFlight() != 0 {
+		t.Fatalf("expected 0 in-flight after panic, got %d", b.InFlight())
+	}
 }

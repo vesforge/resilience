@@ -200,11 +200,21 @@ func TestDoWithDiscardPanicAndBudgetRecovery(t *testing.T) {
 		t.Fatal("timed out waiting for discard callback")
 	}
 
-	// Budget exhausted on first tick must reset timer and fire hedge after refill.
+	// Budget exhausted on first tick must reset timer and fire hedge on tick 2 after refill.
+	baseTime := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	var clockCalls atomic.Int32
+	clk := funcClock(func() time.Time {
+		// Calls: 1=NewBudget, 2=initial TryConsume, 3=tick 1 TryConsume (still empty), 4+=refilled.
+		if clockCalls.Add(1) >= 4 {
+			return baseTime.Add(2 * time.Second)
+		}
+		return baseTime
+	})
 	refillBudget, err := retry.NewBudget(retry.BudgetConfig{
 		MaxTokens:            1,
-		MinTokensPerSec:      100, // 1 token per 10ms
+		MinTokensPerSec:      1,
 		DisableSuccessRefill: true,
+		Clock:                clk,
 	})
 	if err != nil {
 		t.Fatalf("NewBudget refill: %v", err)
@@ -213,7 +223,7 @@ func TestDoWithDiscardPanicAndBudgetRecovery(t *testing.T) {
 		t.Fatal("expected consume on refillBudget")
 	}
 	hBudget, err := New(Config{
-		Delay:     8 * time.Millisecond,
+		Delay:     5 * time.Millisecond,
 		MaxHedges: 2,
 		Budget:    refillBudget,
 	})
@@ -228,8 +238,8 @@ func TestDoWithDiscardPanicAndBudgetRecovery(t *testing.T) {
 		}
 		return "refilled-hedge", nil
 	})
-	if bErr != nil || bVal != "refilled-hedge" || bCalls.Load() != 2 {
-		t.Fatalf("expected refilled hedge to win, got (%q, %v) calls=%d", bVal, bErr, bCalls.Load())
+	if bErr != nil || bVal != "refilled-hedge" || bCalls.Load() != 2 || clockCalls.Load() < 4 {
+		t.Fatalf("expected refilled hedge on tick 2, got (%q, %v) calls=%d clockCalls=%d", bVal, bErr, bCalls.Load(), clockCalls.Load())
 	}
 
 	// runtime.Goexit inside hedged fn must return an error, not false success.
@@ -266,3 +276,7 @@ func TestDoWithDiscardPanicAndBudgetRecovery(t *testing.T) {
 		t.Fatal("expected OnHedge panic to propagate")
 	}
 }
+
+type funcClock func() time.Time
+
+func (f funcClock) Now() time.Time { return f() }

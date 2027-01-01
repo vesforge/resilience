@@ -31,8 +31,13 @@ type ClientProfile struct {
 	RetryNonIdempotent bool
 
 	// MaxReplayBodyBytes caps request body bytes buffered for retries when
-	// req.GetBody is nil. Zero uses the httpx default (1 MiB).
+	// req.GetBody is nil. Zero uses the httpx default (1 MiB) unless
+	// DisableReplayBuffering is true.
 	MaxReplayBodyBytes int64
+
+	// DisableReplayBuffering disables in-memory request body buffering when
+	// req.GetBody is nil (equivalent to httpx.WithMaxReplayBodyBytes(0)).
+	DisableReplayBuffering bool
 
 	// StatusClassifier optionally overrides HTTP status code outcome classification.
 	StatusClassifier func(statusCode int) httpx.Outcome
@@ -117,7 +122,9 @@ func New(cfg Config) *Package {
 		if profile.RetryNonIdempotent {
 			opts = append(opts, httpx.WithRetryNonIdempotent(true))
 		}
-		if profile.MaxReplayBodyBytes > 0 {
+		if profile.DisableReplayBuffering {
+			opts = append(opts, httpx.WithMaxReplayBodyBytes(0))
+		} else if profile.MaxReplayBodyBytes > 0 {
 			opts = append(opts, httpx.WithMaxReplayBodyBytes(profile.MaxReplayBodyBytes))
 		}
 		if profile.StatusClassifier != nil {
