@@ -2,10 +2,8 @@ module github.com/vesforge/resilience/laravel
 
 go 1.27
 
-replace github.com/vesforge/resilience => ../
-
 require (
-	github.com/vesforge/resilience v0.0.0
+	github.com/vesforge/resilience v0.1.0
 	go.laravel.com v0.7.0
 )
 
